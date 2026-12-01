@@ -50,6 +50,8 @@ const SECTIONS = {
       "Politics",
       "Crisis & Geopolitics",
       "Military, Weapons & Defense Tech",
+      "Cybersecurity & Threat Intel",
+      "Singapore & Relocation Watch",
       "Technology & Computer Science",
       "AI",
       "Business & Economics",
@@ -64,6 +66,8 @@ const SECTIONS = {
       "Politics": "Politics",
       "Crisis & Geopolitics": "Crisis & Geopolitics",
       "Military, Weapons & Defense Tech": "Military & Defense",
+      "Cybersecurity & Threat Intel": "Cybersecurity",
+      "Singapore & Relocation Watch": "Singapore & Jobs",
       "Technology & Computer Science": "Tech & Computing",
       "AI": "AI",
       "Business & Economics": "Business & Economics",
@@ -86,6 +90,8 @@ const CATEGORY_DOT_COLORS = {
   "Crisis & Geopolitics": "bg-amber-400",
   "World Crises & Geopolitics": "bg-amber-400",
   "Military, Weapons & Defense Tech": "bg-orange-500",
+  "Cybersecurity & Threat Intel": "bg-red-500",
+  "Singapore & Relocation Watch": "bg-rose-500",
   "Technology & Computer Science": "bg-sky-400",
   "AI": "bg-violet-400",
   "Business & Economics": "bg-emerald-400",
@@ -108,6 +114,7 @@ const state = {
   /** @type {Record<string, number>} */
   counts: {},
   totalUnread: 0,
+  searchQuery: "",
   focusedArticleId: /** @type {string | null} */ (null),
   isRefreshing: false,
 };
@@ -253,7 +260,7 @@ function renderMarketData(data) {
   if (goldContent && data.gold) {
     goldContent.innerHTML = `
       <div class="rounded bg-white dark:bg-[#20242d] px-2.5 py-1.5 border border-slate-200 dark:border-[#2e3442] shadow-sm">
-        <div class="font-sans text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">16 Pae (အခေါက်ရွှေ)</div>
+        <div class="font-sans text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">16 Pae (Pure Gold)</div>
         <div class="font-mono text-xs font-bold text-amber-700 dark:text-amber-400 mt-0.5">
           ${formatNumber(data.gold.market_16pae_mmk_tical)} <span class="text-[9px] font-normal text-slate-400">Ks</span>
         </div>
@@ -465,6 +472,11 @@ function renderArticles() {
         CATEGORY_DOT_COLORS[article.category] || "bg-neutral-400";
       const pubTime = formatPubTime(article.published_ts, article.published_at);
       const isFocused = state.focusedArticleId === article.id;
+      const isTranslatedSource =
+        /^(BBC Burmese|CJ Platform|RFA Burmese|Karen Information Center)/i.test(article.source);
+      const translatedBadge = isTranslatedSource
+        ? `<span class="shrink-0 rounded bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-sky-700 dark:text-sky-300" title="Auto-translated from Burmese to English">Translated</span>`
+        : "";
 
       return `
         <article
@@ -486,6 +498,7 @@ function renderArticles() {
                 <span class="truncate font-sans text-[12px] font-semibold text-slate-500 dark:text-slate-400">
                   ${escapeHtml(article.source)}
                 </span>
+                ${translatedBadge}
               </div>
               <time class="shrink-0 font-mono text-[11px] text-slate-400 dark:text-slate-500" datetime="${escapeHtml(article.published_at)}">
                 ${escapeHtml(pubTime)}
@@ -503,6 +516,14 @@ function renderArticles() {
             <p class="mt-2.5 font-sans text-[15px] leading-[1.6] text-slate-600 dark:text-slate-300">
               ${escapeHtml(article.brief)}
             </p>
+            ${
+              Array.isArray(article.related_sources) && article.related_sources.length > 0
+                ? `<p class="mt-2 font-sans text-[11px] text-slate-500 dark:text-slate-400" title="${escapeHtml(article.related_sources.join(", "))}">
+                     <span class="font-semibold text-slate-600 dark:text-slate-300">+${article.related_sources.length} more source${article.related_sources.length > 1 ? "s" : ""}:</span>
+                     ${escapeHtml(article.related_sources.slice(0, 3).join(" · "))}${article.related_sources.length > 3 ? " …" : ""}
+                   </p>`
+                : ""
+            }
           </div>
 
           <!-- Forbes Action Footer: Read Link (13px Bold), Save / Bookmark Button & Skip Button -->
@@ -643,11 +664,15 @@ function persistLocalDismissedIds(set) {
  */
 async function loadArticles() {
   try {
-    const query =
-      state.activeCategory && state.activeCategory !== "All"
-        ? `?category=${encodeURIComponent(state.activeCategory)}`
-        : "";
-    const res = await fetch(`/api/articles${query}`);
+    const params = new URLSearchParams();
+    if (state.activeCategory && state.activeCategory !== "All") {
+      params.set("category", state.activeCategory);
+    }
+    if (state.searchQuery && state.searchQuery.trim()) {
+      params.set("q", state.searchQuery.trim());
+    }
+    const qs = params.toString();
+    const res = await fetch(`/api/articles${qs ? `?${qs}` : ""}`);
     if (!res.ok) return null;
     /** @type {ArticlesPayload} */
     const data = await res.json();
@@ -893,6 +918,12 @@ async function toggleSaveArticle(articleId) {
  */
 function setupKeyboardShortcuts() {
   window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      document.getElementById("briefing-modal")?.classList.add("hidden");
+      document.getElementById("health-modal")?.classList.add("hidden");
+      return;
+    }
+
     const target = /** @type {HTMLElement | null} */ (event.target);
     if (
       target &&
@@ -903,6 +934,13 @@ function setupKeyboardShortcuts() {
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+    if (event.key === "/") {
+      event.preventDefault();
+      const searchEl = document.getElementById("search-input");
+      if (searchEl) searchEl.focus();
+      return;
+    }
 
     const key = event.key.toLowerCase();
     if (key === "s") {
@@ -1097,7 +1135,211 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+/**
+ * Open and populate the 60-second Morning Executive Brief modal.
+ */
+async function openMorningBrief() {
+  const modal = document.getElementById("briefing-modal");
+  const metaEl = document.getElementById("briefing-meta");
+  const bodyEl = document.getElementById("briefing-body");
+  if (!modal || !metaEl || !bodyEl) return;
+
+  modal.classList.remove("hidden");
+  metaEl.textContent = "Generating briefing…";
+  bodyEl.innerHTML = `<div class="py-6 text-center text-slate-400">Compiling Myanmar, Cybersecurity, AI, Global &amp; Market signals…</div>`;
+
+  try {
+    const res = await fetch("/api/briefing");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const modeLabel = data.mode === "ai" ? "AI Synthesized (Gemini)" : "Instant Executive Digest";
+    metaEl.textContent = `${modeLabel} · ${data.generated_at}`;
+
+    const sectionsHtml = (data.sections || [])
+      .map(
+        (sec) => `
+        <div class="rounded-lg border border-slate-200 dark:border-[#2a2f3a] bg-slate-50/70 dark:bg-[#1a1d24] p-3.5">
+          <h3 class="font-sans text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 mb-2">${escapeHtml(sec.heading)}</h3>
+          <ul class="space-y-1.5">
+            ${(sec.items || [])
+              .map(
+                (item) => `
+                <li class="text-[13px] leading-snug">
+                  <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer" class="font-semibold text-slate-900 dark:text-slate-100 hover:text-rose-700 dark:hover:text-rose-400 hover:underline">
+                    ${escapeHtml(item.title)}
+                  </a>
+                  <span class="ml-1 font-mono text-[10px] text-slate-400">(${escapeHtml(item.source)})</span>
+                </li>
+              `
+              )
+              .join("")}
+          </ul>
+        </div>
+      `
+      )
+      .join("");
+
+    bodyEl.innerHTML = `
+      <div class="rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 px-3.5 py-2.5 font-mono text-xs font-semibold text-amber-900 dark:text-amber-200">
+        ${escapeHtml(data.market_line)}
+      </div>
+      <div class="rounded-lg border border-slate-200 dark:border-[#2a2f3a] bg-white dark:bg-[#1a1d24] p-3.5 text-[13.5px] leading-relaxed whitespace-pre-line text-slate-800 dark:text-slate-200">
+        ${escapeHtml(data.executive_summary)}
+      </div>
+      ${sectionsHtml}
+    `;
+  } catch (err) {
+    metaEl.textContent = "Error";
+    bodyEl.innerHTML = `<div class="text-rose-600">Failed to generate briefing. Please try again.</div>`;
+  }
+}
+
+/**
+ * Open and populate the Feed Health & Observability modal.
+ */
+async function openFeedHealth() {
+  const modal = document.getElementById("health-modal");
+  const metaEl = document.getElementById("health-meta");
+  const bodyEl = document.getElementById("health-body");
+  if (!modal || !metaEl || !bodyEl) return;
+
+  modal.classList.remove("hidden");
+  bodyEl.innerHTML = `<div class="py-6 text-center text-slate-400">Loading feed telemetry…</div>`;
+
+  try {
+    const res = await fetch("/api/health/feeds");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const h = await res.json();
+    const intervalMin = Math.round((h.auto_refresh_interval_seconds || 1800) / 60);
+    metaEl.textContent = `Last refresh: ${h.last_refresh_at} · Auto-refresh every ${intervalMin} min`;
+
+    const catRows = Object.entries(h.category_summary || {})
+      .map(
+        ([cat, stats]) => `
+        <div class="flex items-center justify-between rounded border border-slate-200 dark:border-[#2a2f3a] px-3 py-1.5 text-xs">
+          <span class="font-medium text-slate-800 dark:text-slate-200 truncate pr-2">${escapeHtml(cat)}</span>
+          <span class="font-mono shrink-0 ${stats.failed > 0 ? "text-amber-600 dark:text-amber-400" : "text-emerald-600 dark:text-emerald-400"}">
+            ${stats.ok}/${stats.total} ok
+          </span>
+        </div>
+      `
+      )
+      .join("");
+
+    const failedHtml =
+      h.failed_details && h.failed_details.length > 0
+        ? `
+        <div>
+          <h3 class="font-sans text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 mb-2">Failing Feeds (${h.failed_details.length})</h3>
+          <div class="space-y-1.5">
+            ${h.failed_details
+              .map(
+                (f) => `
+                <div class="rounded border border-rose-200 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/20 px-3 py-1.5 text-xs">
+                  <div class="font-semibold text-rose-900 dark:text-rose-200">${escapeHtml(f.name)} <span class="font-mono text-[10px]">[${escapeHtml(f.error || String(f.status_code || "ERR"))}]</span></div>
+                  <div class="font-mono text-[10px] text-slate-500 truncate">${escapeHtml(f.url)}</div>
+                </div>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+        : `<div class="rounded border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/60 dark:bg-emerald-950/20 px-3 py-2 text-xs font-semibold text-emerald-800 dark:text-emerald-300">All refreshed feeds are healthy with 0 errors.</div>`;
+
+    bodyEl.innerHTML = `
+      <div class="grid grid-cols-3 gap-2.5 text-center">
+        <div class="rounded-lg border border-slate-200 dark:border-[#2a2f3a] bg-slate-50 dark:bg-[#1a1d24] p-3">
+          <div class="font-mono text-lg font-bold text-emerald-600 dark:text-emerald-400">${h.succeeded_feeds}/${h.total_feeds}</div>
+          <div class="text-[11px] text-slate-500">Healthy Feeds (${h.success_rate_pct}%)</div>
+        </div>
+        <div class="rounded-lg border border-slate-200 dark:border-[#2a2f3a] bg-slate-50 dark:bg-[#1a1d24] p-3">
+          <div class="font-mono text-lg font-bold ${h.failed_feeds > 0 ? "text-rose-600" : "text-slate-900 dark:text-white"}">${h.failed_feeds}</div>
+          <div class="text-[11px] text-slate-500">Failed Feeds</div>
+        </div>
+        <div class="rounded-lg border border-slate-200 dark:border-[#2a2f3a] bg-slate-50 dark:bg-[#1a1d24] p-3">
+          <div class="font-mono text-lg font-bold text-slate-900 dark:text-white">${h.duration_seconds}s</div>
+          <div class="text-[11px] text-slate-500">Refresh Latency</div>
+        </div>
+      </div>
+      ${failedHtml}
+      <div>
+        <h3 class="font-sans text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Per-Category Breakdown</h3>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">${catRows}</div>
+      </div>
+    `;
+  } catch (err) {
+    bodyEl.innerHTML = `<div class="text-rose-600">Failed to load feed health metrics.</div>`;
+  }
+}
+
   setupKeyboardShortcuts();
+
+  // Wire FTS5 Instant Search Bar
+  const searchInput = /** @type {HTMLInputElement | null} */ (
+    document.getElementById("search-input")
+  );
+  const searchClearBtn = document.getElementById("search-clear-btn");
+  /** @type {number | null} */
+  let searchTimer = null;
+  if (searchInput) {
+    searchInput.addEventListener("input", () => {
+      state.searchQuery = searchInput.value.trim();
+      if (searchClearBtn) {
+        searchClearBtn.classList.toggle("hidden", !state.searchQuery);
+      }
+      if (searchTimer) window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(() => {
+        loadArticles();
+      }, 200);
+    });
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        searchInput.value = "";
+        state.searchQuery = "";
+        if (searchClearBtn) searchClearBtn.classList.add("hidden");
+        searchInput.blur();
+        loadArticles();
+      }
+    });
+  }
+  if (searchClearBtn && searchInput) {
+    searchClearBtn.addEventListener("click", () => {
+      searchInput.value = "";
+      state.searchQuery = "";
+      searchClearBtn.classList.add("hidden");
+      loadArticles();
+    });
+  }
+
+  // Wire Morning Brief Modal
+  const briefingBtn = document.getElementById("briefing-btn");
+  const briefingModal = document.getElementById("briefing-modal");
+  const closeBriefingBtn = document.getElementById("close-briefing-btn");
+  if (briefingBtn) briefingBtn.addEventListener("click", openMorningBrief);
+  if (closeBriefingBtn && briefingModal) {
+    closeBriefingBtn.addEventListener("click", () => briefingModal.classList.add("hidden"));
+  }
+  if (briefingModal) {
+    briefingModal.addEventListener("click", (e) => {
+      if (e.target === briefingModal) briefingModal.classList.add("hidden");
+    });
+  }
+
+  // Wire Feed Health Modal
+  const healthBtn = document.getElementById("health-btn");
+  const healthModal = document.getElementById("health-modal");
+  const closeHealthBtn = document.getElementById("close-health-btn");
+  if (healthBtn) healthBtn.addEventListener("click", openFeedHealth);
+  if (closeHealthBtn && healthModal) {
+    closeHealthBtn.addEventListener("click", () => healthModal.classList.add("hidden"));
+  }
+  if (healthModal) {
+    healthModal.addEventListener("click", (e) => {
+      if (e.target === healthModal) healthModal.classList.add("hidden");
+    });
+  }
+
   updateDismissCategoryButtonLabel();
 
   loadWeather();

@@ -34,9 +34,9 @@ from app.fetcher import (
 )
 
 
-def test_feeds_config_has_252_sources() -> None:
-    """Verify 14 categories (3 Myanmar + 11 World) with 18 prestigious sources each (252 feeds total)."""
-    assert len(FEEDS_CONFIG) == 14
+def test_feeds_config_has_288_sources() -> None:
+    """Verify 16 categories (3 Myanmar + 13 World incl. Cybersecurity & Singapore) with 18 sources each (288 feeds total)."""
+    assert len(FEEDS_CONFIG) == 16
     total = 0
     for category, sources in FEEDS_CONFIG.items():
         assert len(sources) == 18, f"Category {category} does not have 18 sources"
@@ -44,7 +44,7 @@ def test_feeds_config_has_252_sources() -> None:
             assert src["name"].strip()
             assert src["url"].startswith("http")
             total += 1
-    assert total == 252
+    assert total == 288
 
 
 def test_sanitize_html_to_brief() -> None:
@@ -537,3 +537,43 @@ def test_parse_street_mmk_html_no_crossover() -> None:
 
 
 
+
+
+def test_near_duplicate_stories_are_merged_across_sources(tmp_path: Path) -> None:
+    """Same event from different outlets becomes one card with related_sources; distinct stories stay separate."""
+    from app.database import is_near_duplicate, title_signature
+
+    db_file = tmp_path / "test_dedup.db"
+    init_db(db_file)
+    now_ts = int(time.time())
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    def make(url: str, source: str, title: str) -> ArticleCreate:
+        return ArticleCreate(
+            id=compute_article_id(url),
+            category="Myanmar: Politics & NUG",
+            source=source,
+            title=title,
+            url=url,
+            brief="Brief.",
+            published_at=now_iso,
+            published_ts=now_ts - 600,
+        )
+
+    original = make("https://a.example/1", "The Irrawaddy", "Myanmar refuses to comply with 'inappropriate' parts of genocide ruling")
+    rewrite = make("https://b.example/2", "Reuters", "Myanmar says it will not comply with 'inappropriate' parts of Rohingya genocide ruling - Reuters")
+    distinct = make("https://c.example/3", "DVB", "Thailand plans export ban on chemicals used in Myanmar rare-earth mines")
+
+    assert upsert_articles([original, rewrite, distinct], db_file) == 2
+
+    active = get_active_articles(category="All Myanmar", db_path=db_file)
+    by_id = {a.id: a for a in active}
+    assert rewrite.id not in by_id
+    assert by_id[original.id].related_sources == ["Reuters"]
+    assert by_id[distinct.id].related_sources == []
+
+    # Unrelated headlines that share a year/number must NOT merge
+    assert not is_near_duplicate(
+        title_signature("Victoria election 2026 live results: votes tracker and state seat count"),
+        title_signature("2026 House Election Results by the Numbers"),
+    )

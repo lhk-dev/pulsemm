@@ -45,6 +45,8 @@ FOREX_API_URL = "https://open.er-api.com/v6/latest/USD"
 GOLD_API_URL = "https://api.gold-api.com/price/XAU"
 GOLD_PAXG_API_URL = "https://api.coinbase.com/v2/prices/PAXG-USD/spot"
 MYANMAR_STREET_FX_URL = "https://egcurrency.com/en/currency/mmk"
+GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+MYMEMORY_TRANSLATE_URL = "https://api.mymemory.translated.net/get"
 
 # Traditional Yangon goldsmith (Shwe Bon Thar) formula: 1 Troy Ounce = 1.875 Kyattha (Tical)
 # (Spot_USD / 1.875 * Street_USD_MMK = 16 Pae Academy Gold price per Kyattha)
@@ -98,6 +100,12 @@ MYANMAR_RELEVANCE_RE = re.compile(
 # Myanmar Unicode script pattern (standard Myanmar block, Myanmar extended A & B)
 MYANMAR_BURMESE_UNICODE_RE = re.compile(r"[\u1000-\u109F\uAA60-\uAA7F\uA9E0-\uA9FE]")
 
+# Blocked state-propaganda / low-signal publishers in Myanmar feeds
+BLOCKED_PUBLISHERS_RE = re.compile(
+    r"\b(myanmar international tv|global new light of myanmar|mrtv|myawady|mitv)\b",
+    re.IGNORECASE,
+)
+
 # Curated dedicated Myanmar independent publishers
 DEDICATED_MYANMAR_SOURCES = (
     "frontier",
@@ -110,6 +118,10 @@ DEDICATED_MYANMAR_SOURCES = (
     "rfa",
     "bbc news မြန်မာ",
     "bbc burmese",
+    "narinjara",
+    "shan herald",
+    "karen information center",
+    "khit thit",
 )
 
 # Weapons development, defense R&D, and using technology in the military
@@ -383,16 +395,26 @@ def parse_feed_xml(
         raw_summary = extract_entry_raw_summary(raw_entry)
         clean_brief = sanitize_html_to_brief(raw_summary, max_chars=MAX_BRIEF_CHARS)
 
+        # Extract Google News publisher suffix BEFORE relevance check so publisher names
+        # like "Myanmar International TV" don't falsely trigger Myanmar relevance for unrelated stories
+        extracted_publisher = ""
+        is_dup_brief = _is_duplicate_of_title(clean_title, clean_brief)
+        if is_dup_brief and " - " in clean_title:
+            headline_part, publisher_part = clean_title.rsplit(" - ", 1)
+            clean_title = headline_part.strip()
+            extracted_publisher = publisher_part.strip()
+            clean_brief = ""
+
+        if BLOCKED_PUBLISHERS_RE.search(f"{extracted_publisher} {clean_title} {clean_brief}"):
+            continue
+
         if not is_article_relevant(category, clean_title, clean_brief, source_name):
             continue
 
-        if _is_duplicate_of_title(clean_title, clean_brief):
-            # Extract publisher suffix if present in Google News titles ("Headline - Publisher")
-            if " - " in clean_title:
-                headline_part, publisher_part = clean_title.rsplit(" - ", 1)
-                clean_title = headline_part.strip()
+        if is_dup_brief or _is_duplicate_of_title(clean_title, clean_brief):
+            if extracted_publisher:
                 clean_brief = (
-                    f"Reported via {publisher_part.strip()} ({source_name}). "
+                    f"Reported via {extracted_publisher} ({source_name}). "
                     f"Click 'Read Article' for the full report."
                 )
             else:
@@ -422,37 +444,222 @@ def parse_feed_xml(
     return results
 
 
+async def translate_text_to_english(
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+    text: str,
+) -> str:
+    """Translate Burmese text to English via Google Translate with MyMemory fallback."""
+    if not text or not MYANMAR_BURMESE_UNICODE_RE.search(text):
+        return text
+    async with semaphore:
+        # 1. Primary: Google Translate public endpoint
+        try:
+            resp = await client.get(
+                GOOGLE_TRANSLATE_URL,
+                params={
+                    "client": "gtx",
+                    "sl": "my",
+                    "tl": "en",
+                    "dt": "t",
+                    "q": text,
+                },
+                timeout=6.0,
+            )
+            if resp.status_code == 200:
+                data: Any = resp.json()
+                if isinstance(data, list) and data and isinstance(data[0], list):
+                    parts: list[str] = []
+                    for seg in data[0]:
+                        if isinstance(seg, list) and seg and isinstance(seg[0], str):
+                            parts.append(seg[0])
+                    translated = WHITESPACE_RE.sub(" ", "".join(parts)).strip()
+                    if translated and not MYANMAR_BURMESE_UNICODE_RE.search(translated):
+                        return translated
+        except Exception:
+            pass
+
+        # 2. Fallback: MyMemory Translation API (avoids Google 429 rate limits)
+        try:
+            resp2 = await client.get(
+                MYMEMORY_TRANSLATE_URL,
+                params={"q": text[:480], "langpair": "my|en"},
+                timeout=8.0,
+            )
+            if resp2.status_code == 200:
+                payload: Any = resp2.json()
+                if isinstance(payload, dict):
+                    rd = payload.get("responseData")
+                    if isinstance(rd, dict):
+                        trans2 = rd.get("translatedText")
+                        if isinstance(trans2, str) and trans2.strip():
+                            cleaned = WHITESPACE_RE.sub(" ", html.unescape(trans2)).strip()
+                            if cleaned and not MYANMAR_BURMESE_UNICODE_RE.search(cleaned):
+                                return cleaned
+        except Exception:
+            pass
+
+        return text
+
+
+async def translate_burmese_articles(
+    articles: list[ArticleCreate],
+) -> list[ArticleCreate]:
+    """Auto-translate any Burmese titles and briefs in fetched articles into English."""
+    unique_texts: set[str] = set()
+    for art in articles:
+        if MYANMAR_BURMESE_UNICODE_RE.search(art.title):
+            unique_texts.add(art.title)
+        if MYANMAR_BURMESE_UNICODE_RE.search(art.brief):
+            unique_texts.add(art.brief)
+
+    if not unique_texts:
+        return articles
+
+    semaphore = asyncio.Semaphore(4)
+    translations: dict[str, str] = {}
+    async with httpx.AsyncClient(
+        headers={"User-Agent": BROWSER_USER_AGENT},
+        timeout=httpx.Timeout(6.0),
+    ) as client:
+        text_list = list(unique_texts)
+        translated_list = await asyncio.gather(
+            *(translate_text_to_english(client, semaphore, t) for t in text_list)
+        )
+        for orig, trans in zip(text_list, translated_list):
+            translations[orig] = trans
+
+    updated: list[ArticleCreate] = []
+    for art in articles:
+        new_title = translations.get(art.title, art.title)
+        new_brief = translations.get(art.brief, art.brief)
+        if len(new_brief) > MAX_BRIEF_CHARS:
+            truncated = new_brief[: MAX_BRIEF_CHARS - 1].rsplit(" ", 1)[0].rstrip(".,;:- ")
+            new_brief = f"{truncated or new_brief[: MAX_BRIEF_CHARS - 1]}…"
+        if new_title != art.title or new_brief != art.brief:
+            updated.append(art.model_copy(update={"title": new_title, "brief": new_brief}))
+        else:
+            updated.append(art)
+    return updated
+
+
+class FeedHealthEntry(BaseModel):
+    """Per-feed observability metrics captured during a refresh cycle."""
+
+    category: str
+    name: str
+    url: str
+    ok: bool
+    status_code: int | None = None
+    error: str = ""
+    article_count: int = 0
+    latency_ms: int = 0
+
+
+class FeedHealthSnapshot(BaseModel):
+    """Aggregated feed health and scheduler observability report."""
+
+    total_feeds: int
+    succeeded_feeds: int
+    failed_feeds: int
+    success_rate_pct: float
+    duration_seconds: float
+    last_refresh_at: str
+    auto_refresh_interval_seconds: int = 1800
+    category_summary: dict[str, dict[str, int]]
+    failed_details: list[FeedHealthEntry]
+
+
+_LAST_FEED_HEALTH: FeedHealthSnapshot | None = None
+
+
+def get_last_feed_health() -> FeedHealthSnapshot:
+    """Return the latest captured feed health snapshot (or an empty initial state)."""
+    if _LAST_FEED_HEALTH is not None:
+        return _LAST_FEED_HEALTH
+    total = sum(len(v) for v in FEEDS_CONFIG.values())
+    return FeedHealthSnapshot(
+        total_feeds=total,
+        succeeded_feeds=0,
+        failed_feeds=0,
+        success_rate_pct=0.0,
+        duration_seconds=0.0,
+        last_refresh_at="Not refreshed since server start",
+        category_summary={cat: {"ok": 0, "failed": 0, "total": len(srcs)} for cat, srcs in FEEDS_CONFIG.items()},
+        failed_details=[],
+    )
+
+
 async def fetch_single_feed(
     client: httpx.AsyncClient,
     semaphore: asyncio.Semaphore,
     category: str,
     source: FeedSource,
-) -> tuple[bool, list[ArticleCreate]]:
-    """Fetch and parse a single RSS feed with an 8s timeout and full exception isolation."""
+) -> tuple[bool, list[ArticleCreate], FeedHealthEntry]:
+    """Fetch and parse a single RSS feed with an 8s timeout, exception isolation, and health telemetry."""
     async with semaphore:
+        t0 = time.monotonic()
         try:
             response = await client.get(
                 source["url"],
                 timeout=FEED_TIMEOUT_SECONDS,
                 follow_redirects=True,
             )
+            latency_ms = int((time.monotonic() - t0) * 1000)
             if response.status_code >= 400 or not response.content:
-                return False, []
+                return (
+                    False,
+                    [],
+                    FeedHealthEntry(
+                        category=category,
+                        name=source["name"],
+                        url=source["url"],
+                        ok=False,
+                        status_code=response.status_code,
+                        error=f"HTTP {response.status_code}",
+                        latency_ms=latency_ms,
+                    ),
+                )
             articles = await asyncio.to_thread(
                 parse_feed_xml,
                 response.content,
                 category,
                 source["name"],
             )
-            return True, articles
-        except Exception:
-            return False, []
+            return (
+                True,
+                articles,
+                FeedHealthEntry(
+                    category=category,
+                    name=source["name"],
+                    url=source["url"],
+                    ok=True,
+                    status_code=response.status_code,
+                    article_count=len(articles),
+                    latency_ms=latency_ms,
+                ),
+            )
+        except Exception as exc:
+            latency_ms = int((time.monotonic() - t0) * 1000)
+            return (
+                False,
+                [],
+                FeedHealthEntry(
+                    category=category,
+                    name=source["name"],
+                    url=source["url"],
+                    ok=False,
+                    error=type(exc).__name__,
+                    latency_ms=latency_ms,
+                ),
+            )
 
 
 async def fetch_all_feeds(
     feeds_by_category: dict[str, list[FeedSource]] | None = None,
 ) -> tuple[list[ArticleCreate], RefreshSummary]:
-    """Fetch all 90 feeds concurrently with strict error handling and timeout controls."""
+    """Fetch all configured feeds concurrently with strict error handling, translation, and health tracking."""
+    global _LAST_FEED_HEALTH
     start_time = time.monotonic()
     config = feeds_by_category if feeds_by_category is not None else FEEDS_CONFIG
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_FEEDS)
@@ -466,7 +673,7 @@ async def fetch_all_feeds(
         "Accept-Language": "en-US,en;q=0.9",
     }
 
-    tasks: list[asyncio.Task[tuple[bool, list[ArticleCreate]]]] = []
+    tasks: list[asyncio.Task[tuple[bool, list[ArticleCreate], FeedHealthEntry]]] = []
     async with httpx.AsyncClient(
         headers=headers,
         timeout=httpx.Timeout(FEED_TIMEOUT_SECONDS),
@@ -484,21 +691,45 @@ async def fetch_all_feeds(
     all_articles: list[ArticleCreate] = []
     succeeded = 0
     failed = 0
+    failed_entries: list[FeedHealthEntry] = []
+    category_summary: dict[str, dict[str, int]] = {
+        cat: {"ok": 0, "failed": 0, "total": len(srcs)} for cat, srcs in config.items()
+    }
 
     for res in results:
         if isinstance(res, BaseException):
             failed += 1
             continue
-        ok, feed_articles = res
+        ok, feed_articles, health = res
+        cat_bucket = category_summary.setdefault(
+            health.category, {"ok": 0, "failed": 0, "total": 0}
+        )
         if ok:
             succeeded += 1
+            cat_bucket["ok"] += 1
             all_articles.extend(feed_articles)
         else:
             failed += 1
+            cat_bucket["failed"] += 1
+            failed_entries.append(health)
+
+    all_articles = await translate_burmese_articles(all_articles)
 
     duration = round(time.monotonic() - start_time, 2)
+    total_feeds = len(tasks)
+    if feeds_by_category is None:
+        _LAST_FEED_HEALTH = FeedHealthSnapshot(
+            total_feeds=total_feeds,
+            succeeded_feeds=succeeded,
+            failed_feeds=failed,
+            success_rate_pct=round((succeeded / max(1, total_feeds)) * 100.0, 1),
+            duration_seconds=duration,
+            last_refresh_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            category_summary=category_summary,
+            failed_details=failed_entries,
+        )
     summary = RefreshSummary(
-        total_feeds=len(tasks),
+        total_feeds=total_feeds,
         succeeded_feeds=succeeded,
         failed_feeds=failed,
         fetched_articles=len(all_articles),

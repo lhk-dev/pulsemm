@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import time
@@ -10,9 +11,11 @@ from typing import AsyncIterator
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
+import httpx
 from pydantic import BaseModel
 
 from app.database import (
+    ArticleOut,
     ArticlesResponse,
     DismissCategoryRequest,
     MarketCalibration,
@@ -22,19 +25,23 @@ from app.database import (
     get_active_articles,
     get_unread_counts,
     init_db,
+    merge_existing_duplicates,
     purge_old_articles,
     save_market_calibration,
+    search_articles,
     toggle_save_article,
     upsert_articles,
 )
 from app.feeds_config import FEEDS_CONFIG
 from app.fetcher import (
+    FeedHealthSnapshot,
     MarketResponse,
     RefreshSummary,
     WeatherResponse,
     fetch_all_feeds,
     fetch_market_rates,
     fetch_weather,
+    get_last_feed_health,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -82,6 +89,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Initialize SQLite schema, purge expired articles (>7d), and start background auto-refresh task."""
     init_db()
     await asyncio.to_thread(purge_old_articles, 7)
+    await asyncio.to_thread(merge_existing_duplicates)
     refresh_task = asyncio.create_task(_background_auto_refresh_loop())
     try:
         yield
@@ -119,18 +127,26 @@ async def list_categories() -> dict[str, list[str]]:
 @app.get("/api/articles", response_model=ArticlesResponse)
 async def list_articles(
     category: str | None = Query(default=None, description="Filter by category name"),
+    q: str | None = Query(default=None, description="Full-text search query (SQLite FTS5)"),
     limit: int = Query(default=300, ge=1, le=1000),
 ) -> ArticlesResponse:
-    """Return non-dismissed articles (or saved articles) and unread counts per category."""
-    articles = await asyncio.to_thread(get_active_articles, category, limit)
+    """Return non-dismissed articles (or FTS5 search results) and unread counts per category."""
+    if q and q.strip():
+        articles = await asyncio.to_thread(search_articles, q.strip(), category, limit)
+    else:
+        articles = await asyncio.to_thread(get_active_articles, category, limit)
     raw_counts = await asyncio.to_thread(get_unread_counts)
 
     ordered_counts: dict[str, int] = {}
     ordered_counts["Saved"] = raw_counts.get("Saved", 0)
+    ordered_counts["All Myanmar"] = raw_counts.get("All Myanmar", 0)
+    ordered_counts["All World"] = raw_counts.get("All World", 0)
     for cat in FEEDS_CONFIG:
         ordered_counts[cat] = raw_counts.get(cat, 0)
 
-    total_unread = sum(v for k, v in raw_counts.items() if k != "Saved")
+    total_unread = sum(
+        v for k, v in raw_counts.items() if k not in ("Saved", "All Myanmar", "All World")
+    )
     return ArticlesResponse(
         articles=articles,
         counts=ordered_counts,
@@ -218,4 +234,141 @@ async def reset_market_calibration(
         raise HTTPException(status_code=403, detail="Invalid Admin PIN")
     await asyncio.to_thread(clear_market_calibration)
     return await fetch_market_rates()
+
+
+@app.get("/api/health/feeds", response_model=FeedHealthSnapshot)
+async def feed_health() -> FeedHealthSnapshot:
+    """Return per-category and failed-feed observability metrics from the latest refresh cycle."""
+    return get_last_feed_health()
+
+
+class BriefingItem(BaseModel):
+    """Single headline entry inside the Morning Brief."""
+
+    title: str
+    source: str
+    category: str
+    url: str
+
+
+class BriefingSection(BaseModel):
+    """Grouped briefing section."""
+
+    heading: str
+    items: list[BriefingItem]
+
+
+class MorningBriefResponse(BaseModel):
+    """Executive 60-second briefing combining top Myanmar, Cyber/AI, World, and Market signals."""
+
+    generated_at: str
+    mode: str
+    executive_summary: str
+    market_line: str
+    sections: list[BriefingSection]
+
+
+def _pick_distinct(articles: list[ArticleOut], count: int) -> list[BriefingItem]:
+    """Select top distinct stories (avoiding duplicate titles) for the briefing."""
+    seen: set[str] = set()
+    picked: list[BriefingItem] = []
+    for art in articles:
+        key = art.title.strip().lower()[:60]
+        if key in seen:
+            continue
+        seen.add(key)
+        picked.append(
+            BriefingItem(
+                title=art.title,
+                source=art.source,
+                category=art.category,
+                url=art.url,
+            )
+        )
+        if len(picked) >= count:
+            break
+    return picked
+
+
+@app.get("/api/briefing", response_model=MorningBriefResponse)
+async def morning_brief() -> MorningBriefResponse:
+    """Generate a 60-second Morning Brief using Gemini API if configured, or smart extractive summary."""
+    myanmar_arts = await asyncio.to_thread(get_active_articles, "All Myanmar", 25)
+    cyber_arts = await asyncio.to_thread(
+        get_active_articles, "Cybersecurity & Threat Intel", 15
+    )
+    ai_arts = await asyncio.to_thread(get_active_articles, "AI", 10)
+    crisis_arts = await asyncio.to_thread(get_active_articles, "Crisis & Geopolitics", 15)
+    market = await fetch_market_rates()
+
+    usd = next((c for c in market.currencies if c.code == "USD"), None)
+    sgd = next((c for c in market.currencies if c.code == "SGD"), None)
+    thb = next((c for c in market.currencies if c.code == "THB"), None)
+    market_line = (
+        f"USD/MMK {int(usd.market_est_mmk):,} Ks · "
+        f"SGD/MMK {int(sgd.market_est_mmk):,} Ks · "
+        f"THB/MMK {thb.market_est_mmk:.1f} Ks · "
+        f"16 Pae Gold {market.gold.market_16pae_mmk_tical:,} Ks/tical"
+        if (usd and sgd and thb)
+        else "Yangon FX & Gold live ticker active"
+    )
+
+    sections = [
+        BriefingSection(heading="Myanmar Watch", items=_pick_distinct(myanmar_arts, 5)),
+        BriefingSection(
+            heading="Cybersecurity & AI Radar",
+            items=_pick_distinct(cyber_arts + ai_arts, 4),
+        ),
+        BriefingSection(
+            heading="Global Crisis & Geopolitics",
+            items=_pick_distinct(crisis_arts, 4),
+        ),
+    ]
+
+    mode = "extractive"
+    executive_summary = (
+        f"Tracking {len(myanmar_arts)} active Myanmar dispatches, "
+        f"{len(cyber_arts)} cybersecurity alerts, and {len(crisis_arts)} global geopolitical updates. "
+        "Review the top priority headlines below or set GEMINI_API_KEY for AI prose synthesis."
+    )
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        prompt_lines = [
+            "Write a concise 4-bullet executive morning briefing (under 120 words, plain English, no markdown headers) "
+            "covering: (1) Myanmar situation, (2) Yangon FX/Gold, (3) Cybersecurity/AI, (4) Global geopolitics.",
+            f"Market: {market_line}",
+        ]
+        for sec in sections:
+            prompt_lines.append(f"\n{sec.heading}:")
+            for item in sec.items:
+                prompt_lines.append(f"- {item.title} ({item.source})")
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as client:
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}",
+                    json={
+                        "contents": [{"parts": [{"text": "\n".join(prompt_lines)}]}]
+                    },
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    cand = payload.get("candidates", [{}])[0]
+                    parts = cand.get("content", {}).get("parts", [])
+                    ai_text = "".join(
+                        p.get("text", "") for p in parts if isinstance(p, dict)
+                    ).strip()
+                    if ai_text:
+                        executive_summary = ai_text
+                        mode = "ai"
+        except Exception:
+            pass
+
+    return MorningBriefResponse(
+        generated_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        mode=mode,
+        executive_summary=executive_summary,
+        market_line=market_line,
+        sections=sections,
+    )
 

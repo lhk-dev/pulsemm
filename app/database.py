@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -59,6 +60,85 @@ class ArticleOut(BaseModel):
     published_ts: int
     dismissed: bool = False
     saved: bool = False
+    related_sources: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Near-duplicate story detection (same event reported by different outlets)
+# ---------------------------------------------------------------------------
+DEDUP_WINDOW_SECONDS = 4 * 86400  # compare against stories from the last 4 days
+DEDUP_JACCARD_THRESHOLD = 0.55  # overlap / union of meaningful title words
+DEDUP_CONTAINMENT_THRESHOLD = 0.8  # overlap / smaller title (handles short vs long headlines)
+DEDUP_MIN_TOKENS = 4  # titles with fewer meaningful words are never merged
+RELATED_SEPARATOR = " | "
+
+_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_PUBLISHER_SUFFIX_RE = re.compile(r"\s+[-|–—]\s+[^-|–—]{2,60}$")
+_STOPWORDS = frozenset(
+    """
+    a an the and or but of in on at to for from by with as is are was were be been being
+    it its this that these those after before over under into amid against about than then
+    says said say new news report reports reported update updates live latest how why what
+    who will would could should may might can has have had not no up out off more most
+    """.split()
+)
+
+
+def _split_related(raw: object) -> list[str]:
+    """Convert the stored related_sources text into a clean list."""
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    return [s.strip() for s in raw.split(RELATED_SEPARATOR) if s.strip()]
+
+
+def title_signature(title: str) -> frozenset[str]:
+    """Reduce a headline to its meaningful words (lowercase, no publisher suffix or stopwords)."""
+    cleaned = _PUBLISHER_SUFFIX_RE.sub("", title.strip()).lower()
+    return frozenset(
+        tok
+        for tok in _TITLE_TOKEN_RE.findall(cleaned)
+        if len(tok) > 2 and tok not in _STOPWORDS and not tok.isdigit()
+    )
+
+
+def is_near_duplicate(sig_a: frozenset[str], sig_b: frozenset[str]) -> bool:
+    """Return True when two headline signatures describe the same story."""
+    if len(sig_a) < DEDUP_MIN_TOKENS or len(sig_b) < DEDUP_MIN_TOKENS:
+        return False
+    overlap = len(sig_a & sig_b)
+    if overlap < 3:
+        return False
+    jaccard = overlap / len(sig_a | sig_b)
+    containment = overlap / min(len(sig_a), len(sig_b))
+    return jaccard >= DEDUP_JACCARD_THRESHOLD or containment >= DEDUP_CONTAINMENT_THRESHOLD
+
+
+class _DedupIndex:
+    """Inverted word index so each new headline is only compared with plausible matches."""
+
+    def __init__(self) -> None:
+        self._sigs: dict[str, frozenset[str]] = {}
+        self._by_token: dict[str, set[str]] = {}
+
+    def add(self, article_id: str, sig: frozenset[str]) -> None:
+        self._sigs[article_id] = sig
+        for tok in sig:
+            self._by_token.setdefault(tok, set()).add(article_id)
+
+    def find_match(self, sig: frozenset[str]) -> str | None:
+        if len(sig) < DEDUP_MIN_TOKENS:
+            return None
+        hits: dict[str, int] = {}
+        for tok in sig:
+            for cand in self._by_token.get(tok, ()):
+                hits[cand] = hits.get(cand, 0) + 1
+        # Check the strongest candidates first
+        for cand, shared in sorted(hits.items(), key=lambda kv: kv[1], reverse=True):
+            if shared < 3:
+                break
+            if is_near_duplicate(sig, self._sigs[cand]):
+                return cand
+        return None
 
 
 class ArticlesResponse(BaseModel):
@@ -169,6 +249,10 @@ def init_db(db_path: Path | None = None) -> None:
             conn.execute("ALTER TABLE articles ADD COLUMN saved INTEGER NOT NULL DEFAULT 0;")
         except sqlite3.OperationalError:
             pass
+        try:
+            conn.execute("ALTER TABLE articles ADD COLUMN related_sources TEXT NOT NULL DEFAULT '';")
+        except sqlite3.OperationalError:
+            pass
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_articles_active
@@ -194,18 +278,98 @@ def init_db(db_path: Path | None = None) -> None:
             );
             """
         )
+        # SQLite FTS5 Full-Text Search virtual table + automatic sync triggers
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+                title,
+                brief,
+                source,
+                category,
+                content='articles',
+                content_rowid='rowid'
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS articles_fts_ai AFTER INSERT ON articles BEGIN
+                INSERT INTO articles_fts(rowid, title, brief, source, category)
+                VALUES (new.rowid, new.title, new.brief, new.source, new.category);
+            END;
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS articles_fts_ad AFTER DELETE ON articles BEGIN
+                INSERT INTO articles_fts(articles_fts, rowid, title, brief, source, category)
+                VALUES ('delete', old.rowid, old.title, old.brief, old.source, old.category);
+            END;
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS articles_fts_au AFTER UPDATE OF title, brief, source, category ON articles BEGIN
+                INSERT INTO articles_fts(articles_fts, rowid, title, brief, source, category)
+                VALUES ('delete', old.rowid, old.title, old.brief, old.source, old.category);
+                INSERT INTO articles_fts(rowid, title, brief, source, category)
+                VALUES (new.rowid, new.title, new.brief, new.source, new.category);
+            END;
+            """
+        )
+        # Rebuild FTS index if articles exist and FTS is out of sync (e.g. first migration)
+        art_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM articles;").fetchone()
+        fts_cnt_row = conn.execute("SELECT COUNT(*) AS cnt FROM articles_fts;").fetchone()
+        if art_cnt_row and fts_cnt_row and int(art_cnt_row["cnt"]) != int(fts_cnt_row["cnt"]):
+            conn.execute("INSERT INTO articles_fts(articles_fts) VALUES('rebuild');")
 
 
 def upsert_articles(
     articles: list[ArticleCreate], db_path: Path | None = None
 ) -> int:
-    """Insert new articles while ignoring existing canonical URL hashes (preserving dismissed state)."""
+    """Insert new articles, merging near-duplicate stories from other outlets into the existing card.
+
+    When a headline matches a story already stored in the last few days, the new article is NOT
+    inserted; instead its source name is appended to the original's related_sources list.
+    """
     if not articles:
         return 0
     now_iso = datetime.now(timezone.utc).isoformat()
+    cutoff_ts = int(datetime.now(timezone.utc).timestamp()) - DEDUP_WINDOW_SECONDS
     inserted = 0
     with get_connection(db_path) as conn:
+        index = _DedupIndex()
+        sources_by_id: dict[str, str] = {}
+        for row in conn.execute(
+            "SELECT id, title, source FROM articles WHERE published_ts >= ?;",
+            (cutoff_ts,),
+        ).fetchall():
+            index.add(str(row["id"]), title_signature(str(row["title"])))
+            sources_by_id[str(row["id"])] = str(row["source"])
+
         for article in articles:
+            exists = conn.execute(
+                "SELECT 1 FROM articles WHERE id = ?;", (article.id,)
+            ).fetchone()
+            if exists:
+                continue
+
+            sig = title_signature(article.title)
+            match_id = index.find_match(sig)
+            if match_id is not None:
+                if sources_by_id.get(match_id) != article.source:
+                    row = conn.execute(
+                        "SELECT related_sources FROM articles WHERE id = ?;", (match_id,)
+                    ).fetchone()
+                    related = _split_related(row["related_sources"]) if row else []
+                    if article.source not in related and len(related) < 12:
+                        related.append(article.source)
+                        conn.execute(
+                            "UPDATE articles SET related_sources = ? WHERE id = ?;",
+                            (RELATED_SEPARATOR.join(related), match_id),
+                        )
+                continue
+
             cursor = conn.execute(
                 """
                 INSERT INTO articles (
@@ -229,7 +393,46 @@ def upsert_articles(
             )
             if cursor.rowcount > 0:
                 inserted += 1
+                index.add(article.id, sig)
+                sources_by_id[article.id] = article.source
     return inserted
+
+
+def merge_existing_duplicates(db_path: Path | None = None) -> int:
+    """One-time cleanup: fold near-duplicate unsaved stories already in the DB into the oldest copy."""
+    removed = 0
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, source, saved, related_sources
+            FROM articles
+            ORDER BY published_ts ASC;
+            """
+        ).fetchall()
+        index = _DedupIndex()
+        meta: dict[str, tuple[str, list[str]]] = {}
+        for row in rows:
+            aid = str(row["id"])
+            sig = title_signature(str(row["title"]))
+            match_id = index.find_match(sig)
+            if match_id is not None and int(row["saved"]) == 0:
+                keep_source, related = meta[match_id]
+                src = str(row["source"])
+                for extra in [src, *_split_related(row["related_sources"])]:
+                    if extra != keep_source and extra not in related and len(related) < 12:
+                        related.append(extra)
+                conn.execute("DELETE FROM articles WHERE id = ?;", (aid,))
+                removed += 1
+                continue
+            index.add(aid, sig)
+            meta[aid] = (str(row["source"]), _split_related(row["related_sources"]))
+
+        for aid, (_, related) in meta.items():
+            conn.execute(
+                "UPDATE articles SET related_sources = ? WHERE id = ?;",
+                (RELATED_SEPARATOR.join(related), aid),
+            )
+    return removed
 
 
 def get_active_articles(
@@ -246,7 +449,7 @@ def get_active_articles(
             rows = conn.execute(
                 """
                 SELECT id, category, source, title, url, brief,
-                       published_at, published_ts, dismissed, saved
+                       published_at, published_ts, dismissed, saved, related_sources
                 FROM articles
                 WHERE saved = 1
                 ORDER BY published_ts DESC
@@ -258,7 +461,7 @@ def get_active_articles(
             rows = conn.execute(
                 """
                 SELECT id, category, source, title, url, brief,
-                       published_at, published_ts, dismissed, saved
+                       published_at, published_ts, dismissed, saved, related_sources
                 FROM articles
                 WHERE dismissed = 0 AND published_ts >= ? AND category LIKE 'Myanmar%'
                 ORDER BY published_ts DESC
@@ -270,7 +473,7 @@ def get_active_articles(
             rows = conn.execute(
                 """
                 SELECT id, category, source, title, url, brief,
-                       published_at, published_ts, dismissed, saved
+                       published_at, published_ts, dismissed, saved, related_sources
                 FROM articles
                 WHERE dismissed = 0 AND published_ts >= ? AND category NOT LIKE 'Myanmar%'
                 ORDER BY published_ts DESC
@@ -282,7 +485,7 @@ def get_active_articles(
             rows = conn.execute(
                 """
                 SELECT id, category, source, title, url, brief,
-                       published_at, published_ts, dismissed, saved
+                       published_at, published_ts, dismissed, saved, related_sources
                 FROM articles
                 WHERE dismissed = 0 AND published_ts >= ? AND category = ?
                 ORDER BY published_ts DESC
@@ -294,7 +497,7 @@ def get_active_articles(
             rows = conn.execute(
                 """
                 SELECT id, category, source, title, url, brief,
-                       published_at, published_ts, dismissed, saved
+                       published_at, published_ts, dismissed, saved, related_sources
                 FROM articles
                 WHERE dismissed = 0 AND published_ts >= ?
                 ORDER BY published_ts DESC
@@ -315,6 +518,71 @@ def get_active_articles(
             published_ts=int(row["published_ts"]),
             dismissed=bool(row["dismissed"]),
             saved=bool(row["saved"]) if "saved" in row.keys() else False,
+            related_sources=_split_related(row["related_sources"]) if "related_sources" in row.keys() else [],
+        )
+        for row in rows
+    ]
+
+
+def search_articles(
+    query: str,
+    category: str | None = None,
+    limit: int = 150,
+    db_path: Path | None = None,
+) -> list[ArticleOut]:
+    """Full-text prefix search over title, brief, source, and category via SQLite FTS5."""
+    tokens = re.findall(r"\w+", query.strip())
+    if not tokens:
+        return get_active_articles(category=category, limit=limit, db_path=db_path)
+
+    fts_expr = " AND ".join(f'"{tok}"*' for tok in tokens[:10])
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    cutoff_ts = now_ts - (7 * 86400)
+
+    where_clauses = ["articles_fts MATCH ?"]
+    params: list[object] = [fts_expr]
+
+    if category == "Saved":
+        where_clauses.append("a.saved = 1")
+    else:
+        where_clauses.append("a.dismissed = 0")
+        where_clauses.append("a.published_ts >= ?")
+        params.append(cutoff_ts)
+        if category == "All Myanmar":
+            where_clauses.append("a.category LIKE 'Myanmar%'")
+        elif category == "All World":
+            where_clauses.append("a.category NOT LIKE 'Myanmar%'")
+        elif category and category != "All":
+            where_clauses.append("a.category = ?")
+            params.append(category)
+
+    params.append(limit)
+    sql = f"""
+        SELECT a.id, a.category, a.source, a.title, a.url, a.brief,
+               a.published_at, a.published_ts, a.dismissed, a.saved, a.related_sources
+        FROM articles_fts
+        JOIN articles a ON a.rowid = articles_fts.rowid
+        WHERE {' AND '.join(where_clauses)}
+        ORDER BY bm25(articles_fts), a.published_ts DESC
+        LIMIT ?;
+    """
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(sql, tuple(params)).fetchall()
+
+    return [
+        ArticleOut(
+            id=str(row["id"]),
+            category=str(row["category"]),
+            source=str(row["source"]),
+            title=str(row["title"]),
+            url=str(row["url"]),
+            brief=str(row["brief"]),
+            published_at=str(row["published_at"]),
+            published_ts=int(row["published_ts"]),
+            dismissed=bool(row["dismissed"]),
+            saved=bool(row["saved"]) if "saved" in row.keys() else False,
+            related_sources=_split_related(row["related_sources"]) if "related_sources" in row.keys() else [],
         )
         for row in rows
     ]
