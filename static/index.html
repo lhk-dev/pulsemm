@@ -164,18 +164,18 @@
         <div class="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-12 bg-slate-50 dark:bg-[#1a1d24] border border-slate-200 dark:border-[#2a2f3a] rounded-lg p-3">
           
           <!-- Yangon Street FX Ticker -->
-          <div class="lg:col-span-6 pr-0 lg:pr-3 lg:border-r border-slate-200 dark:border-[#2a2f3a]">
-            <div class="flex items-center justify-between mb-2">
-              <span class="font-sans text-[11px] font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+          <div class="lg:col-span-5 pr-0 lg:pr-3 lg:border-r border-slate-200 dark:border-[#2a2f3a]">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+              <span class="font-sans text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                 <span class="h-2 w-2 rounded-full bg-emerald-500"></span>
-                Yangon Street FX (Market Rate)
+                Yangon Street FX
               </span>
               <div class="flex flex-wrap items-center gap-1.5">
-                <span id="fx-updated" class="font-mono text-[10px] text-slate-500 dark:text-slate-400">Loading…</span>
+                <span id="fx-updated" class="font-mono text-[11px] text-slate-500 dark:text-slate-400">Loading…</span>
                 <button
                   id="toggle-market-history-btn"
                   type="button"
-                  class="rounded border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 font-sans text-[10px] font-bold text-amber-900 dark:text-amber-200 hover:border-amber-500 transition"
+                  class="rounded border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 font-sans text-[11px] font-bold text-amber-900 dark:text-amber-200 hover:border-amber-500 transition"
                   title="View 7-day daily history and all intraday rate changes"
                 >
                   <span id="market-history-btn-label">7d &amp; Intraday</span>
@@ -183,7 +183,7 @@
                 <button
                   id="toggle-calibrate-btn"
                   type="button"
-                  class="rounded border border-slate-300 dark:border-[#383f4e] bg-white dark:bg-[#20242d] px-1.5 py-0.5 font-sans text-[10px] font-semibold text-slate-700 dark:text-slate-200 hover:border-slate-400 transition"
+                  class="rounded border border-slate-300 dark:border-[#383f4e] bg-white dark:bg-[#20242d] px-2 py-0.5 font-sans text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-slate-400 transition"
                   title="Calibrate daily Yangon street exchange rates"
                 >
                   ✎ Calibrate
@@ -196,13 +196,13 @@
           </div>
 
           <!-- Myanmar Gold Price -->
-          <div class="lg:col-span-3 px-0 lg:px-3 lg:border-r border-slate-200 dark:border-[#2a2f3a]">
+          <div class="lg:col-span-4 px-0 lg:px-3 lg:border-r border-slate-200 dark:border-[#2a2f3a]">
             <div class="flex items-center justify-between mb-2">
-              <span class="font-sans text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+              <span class="font-sans text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
                 <span class="h-2 w-2 rounded-full bg-amber-500"></span>
                 Myanmar Gold (1 Tical)
               </span>
-              <span id="gold-spot-badge" class="font-mono text-[10px] text-slate-500 dark:text-slate-400">XAU —</span>
+              <span id="gold-spot-badge" class="font-mono text-[11px] text-slate-500 dark:text-slate-400">XAU —</span>
             </div>
             <div id="gold-content" class="grid grid-cols-2 gap-2">
               <!-- Rendered dynamically by app.js -->
@@ -212,11 +212,11 @@
           <!-- Yangon Weather Forecast -->
           <div class="lg:col-span-3 pl-0 lg:pl-3">
             <div class="flex items-center justify-between mb-2">
-              <span id="weather-location" class="font-sans text-[11px] font-bold uppercase tracking-wider text-sky-800 dark:text-sky-300 flex items-center gap-1.5">
+              <span id="weather-location" class="font-sans text-xs font-bold uppercase tracking-wider text-sky-800 dark:text-sky-300 flex items-center gap-1.5">
                 <span class="h-2 w-2 rounded-full bg-sky-500"></span>
                 Yangon Weather
               </span>
-              <span id="weather-condition" class="font-mono text-[10px] text-slate-500 dark:text-slate-400">Loading…</span>
+              <span id="weather-condition" class="font-mono text-[11px] text-slate-500 dark:text-slate-400">Loading…</span>
             </div>
             <div id="weather-content" class="flex items-center justify-between rounded bg-white dark:bg-[#20242d] px-3 py-1.5 border border-slate-200 dark:border-[#2e3442]">
               <div>
@@ -282,12 +282,12 @@
         <div id="market-history-drawer" class="hidden mt-2.5 rounded-lg border border-slate-200 dark:border-[#2a2f3a] bg-white dark:bg-[#1a1d24] p-3.5 shadow-sm space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-[#2a2f3a]">
             <div>
-              <div class="font-sans text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <div class="font-sans text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <span>7-Day Gold &amp; Currency Tracker</span>
-                <span class="rounded bg-slate-100 dark:bg-[#242936] px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:text-slate-300">MMT (UTC+6:30)</span>
+                <span class="rounded bg-slate-100 dark:bg-[#242936] px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:text-slate-300">MMT (UTC+6:30)</span>
               </div>
-              <p class="font-sans text-[11px] text-slate-500 dark:text-slate-400">
-                Click any of the last 7 days to inspect every intraday price shift (morning, midday, afternoon, evening, and live updates).
+              <p class="font-sans text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Click any day to inspect every intraday price shift (morning, midday, afternoon, evening, and live updates).
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">

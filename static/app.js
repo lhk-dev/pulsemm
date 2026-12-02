@@ -229,15 +229,15 @@ function formatDeltaBadge(delta, isDecimal = false) {
   const val = Number(delta || 0);
   const threshold = isDecimal ? 0.05 : 0.5;
   if (Math.abs(val) < threshold) {
-    return `<span class="font-mono text-[10px] text-slate-400 dark:text-slate-500">— 0</span>`;
+    return `<span class="font-mono text-xs text-slate-400 dark:text-slate-500">— 0</span>`;
   }
   const absText = isDecimal
     ? Math.abs(val).toFixed(1)
     : formatNumber(Math.round(Math.abs(val)));
   if (val > 0) {
-    return `<span class="font-mono text-[10px] font-bold text-rose-600 dark:text-rose-400" title="Increased in MMK">▲ +${absText}</span>`;
+    return `<span class="font-mono text-xs font-bold text-rose-600 dark:text-rose-400" title="Increased in MMK">▲ +${absText}</span>`;
   }
-  return `<span class="font-mono text-[10px] font-bold text-emerald-600 dark:text-emerald-400" title="Decreased in MMK">▼ -${absText}</span>`;
+  return `<span class="font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400" title="Decreased in MMK">▼ -${absText}</span>`;
 }
 
 /**
@@ -313,7 +313,7 @@ function renderMarketHistoryDrawer() {
         const cls = active
           ? "bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white font-bold"
           : "bg-slate-50 dark:bg-[#20242d] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#343b48] hover:border-slate-400";
-        return `<button type="button" data-market-asset="${opt.id}" class="rounded border px-2 py-0.5 font-sans text-[10px] transition ${cls}">${opt.label}</button>`;
+        return `<button type="button" data-market-asset="${opt.id}" class="rounded border px-2.5 py-1 font-sans text-xs transition ${cls}">${opt.label}</button>`;
       })
       .join("");
   }
@@ -331,48 +331,48 @@ function renderMarketHistoryDrawer() {
       if (asset === "ALL") {
         const g16Short = `${(d.gold_16pae_close / 1000000).toFixed(2)}M`;
         bodyMetrics = `
-          <div class="mt-1 flex items-baseline justify-between gap-1">
-            <span class="font-mono text-[11px] font-bold text-amber-700 dark:text-amber-400">${g16Short}</span>
+          <div class="mt-1.5 flex items-baseline justify-between gap-1">
+            <span class="font-mono text-sm font-bold text-amber-700 dark:text-amber-400">${g16Short}</span>
             ${formatDeltaBadge(d.gold_16pae_day_change, false)}
           </div>
-          <div class="mt-0.5 flex items-baseline justify-between gap-1">
-            <span class="font-mono text-[11px] font-bold text-emerald-700 dark:text-emerald-400">$${formatNumber(d.usd_close)}</span>
+          <div class="mt-1 flex items-baseline justify-between gap-1">
+            <span class="font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400">$${formatNumber(d.usd_close)}</span>
             ${formatDeltaBadge(d.usd_day_change, false)}
           </div>
         `;
       } else if (asset === "GOLD_16") {
         bodyMetrics = `
-          <div class="mt-1 font-mono text-xs font-bold text-amber-700 dark:text-amber-400">${formatNumber(d.gold_16pae_close)}</div>
+          <div class="mt-1.5 font-mono text-sm font-bold text-amber-700 dark:text-amber-400">${formatNumber(d.gold_16pae_close)}</div>
           <div class="mt-0.5 flex items-center justify-between">${formatDeltaBadge(d.gold_16pae_day_change, false)}</div>
-          <div class="mt-0.5 font-mono text-[9px] text-slate-400">L:${(d.gold_16pae_low / 1000000).toFixed(2)}M · H:${(d.gold_16pae_high / 1000000).toFixed(2)}M</div>
+          <div class="mt-0.5 font-mono text-[11px] text-slate-400">L:${(d.gold_16pae_low / 1000000).toFixed(2)}M · H:${(d.gold_16pae_high / 1000000).toFixed(2)}M</div>
         `;
       } else if (asset === "GOLD_15") {
         bodyMetrics = `
-          <div class="mt-1 font-mono text-xs font-bold text-amber-700 dark:text-amber-400">${formatNumber(d.gold_15pae_close)}</div>
+          <div class="mt-1.5 font-mono text-sm font-bold text-amber-700 dark:text-amber-400">${formatNumber(d.gold_15pae_close)}</div>
           <div class="mt-0.5 flex items-center justify-between">${formatDeltaBadge(d.gold_15pae_day_change, false)}</div>
         `;
       } else if (asset === "SGD") {
         bodyMetrics = `
-          <div class="mt-1 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">${formatNumber(d.sgd_close)} Ks</div>
+          <div class="mt-1.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400">${formatNumber(d.sgd_close)} Ks</div>
           <div class="mt-0.5">${formatDeltaBadge(d.sgd_day_change, false)}</div>
-          <div class="mt-0.5 font-mono text-[9px] text-slate-400">L:${formatNumber(d.sgd_low)} · H:${formatNumber(d.sgd_high)}</div>
+          <div class="mt-0.5 font-mono text-[11px] text-slate-400">L:${formatNumber(d.sgd_low)} · H:${formatNumber(d.sgd_high)}</div>
         `;
       } else if (asset === "THB") {
         bodyMetrics = `
-          <div class="mt-1 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">${d.thb_close.toFixed(1)} Ks</div>
+          <div class="mt-1.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400">${d.thb_close.toFixed(1)} Ks</div>
           <div class="mt-0.5">${formatDeltaBadge(d.thb_day_change, true)}</div>
-          <div class="mt-0.5 font-mono text-[9px] text-slate-400">L:${d.thb_low.toFixed(1)} · H:${d.thb_high.toFixed(1)}</div>
+          <div class="mt-0.5 font-mono text-[11px] text-slate-400">L:${d.thb_low.toFixed(1)} · H:${d.thb_high.toFixed(1)}</div>
         `;
       } else if (asset === "EUR") {
         bodyMetrics = `
-          <div class="mt-1 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">${formatNumber(d.eur_close)} Ks</div>
+          <div class="mt-1.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400">${formatNumber(d.eur_close)} Ks</div>
           <div class="mt-0.5">${formatDeltaBadge(d.eur_day_change, false)}</div>
         `;
       } else {
         bodyMetrics = `
-          <div class="mt-1 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">${formatNumber(d.usd_close)} Ks</div>
+          <div class="mt-1.5 font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400">${formatNumber(d.usd_close)} Ks</div>
           <div class="mt-0.5">${formatDeltaBadge(d.usd_day_change, false)}</div>
-          <div class="mt-0.5 font-mono text-[9px] text-slate-400">L:${formatNumber(d.usd_low)} · H:${formatNumber(d.usd_high)}</div>
+          <div class="mt-0.5 font-mono text-[11px] text-slate-400">L:${formatNumber(d.usd_low)} · H:${formatNumber(d.usd_high)}</div>
         `;
       }
 
@@ -380,11 +380,11 @@ function renderMarketHistoryDrawer() {
         <button
           type="button"
           data-select-market-date="${escapeHtml(d.mmt_date)}"
-          class="text-left rounded border p-2 transition ${cardBorder}"
+          class="text-left rounded border p-2.5 transition ${cardBorder}"
         >
           <div class="flex items-center justify-between gap-1">
-            <span class="font-sans text-[10px] font-bold text-slate-800 dark:text-slate-200 truncate">${escapeHtml(d.label)}</span>
-            <span class="shrink-0 rounded bg-slate-200/80 dark:bg-[#2c3342] px-1 py-0.2 font-mono text-[9px] font-semibold text-slate-700 dark:text-slate-300" title="${d.update_count} price updates recorded on this day">${d.update_count}x</span>
+            <span class="font-sans text-xs font-bold text-slate-800 dark:text-slate-200 truncate">${escapeHtml(d.label)}</span>
+            <span class="shrink-0 rounded bg-slate-200/80 dark:bg-[#2c3342] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300" title="${d.update_count} price updates recorded on this day">${d.update_count}x</span>
           </div>
           ${bodyMetrics}
         </button>
@@ -406,61 +406,61 @@ function renderMarketHistoryDrawer() {
       const isLatest = idx === ticks.length - 1;
       const badgeLabel =
         t.source_tag === "calibrated"
-          ? `<span class="rounded bg-rose-100 dark:bg-rose-950/60 px-1.5 py-0.5 text-[9px] font-bold text-rose-800 dark:text-rose-300">Calibrated</span>`
+          ? `<span class="rounded bg-rose-100 dark:bg-rose-950/60 px-2 py-0.5 text-[11px] font-bold text-rose-800 dark:text-rose-300">Calibrated</span>`
           : t.source_tag === "live"
-          ? `<span class="rounded bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.5 text-[9px] font-bold text-emerald-800 dark:text-emerald-300">Live Street</span>`
-          : `<span class="rounded bg-slate-200 dark:bg-[#262b36] px-1.5 py-0.5 text-[9px] font-medium text-slate-600 dark:text-slate-400" title="Estimated from real world gold spot &amp; ECB cross-rates; no historical Yangon street data exists">Estimated</span>`;
+          ? `<span class="rounded bg-emerald-100 dark:bg-emerald-950/60 px-2 py-0.5 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">Live Street</span>`
+          : `<span class="rounded bg-slate-200 dark:bg-[#262b36] px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-400" title="Estimated from real world gold spot &amp; ECB cross-rates; no historical Yangon street data exists">Estimated</span>`;
 
       return `
         <tr class="border-t border-slate-200/80 dark:border-[#242936] ${isLatest ? "font-semibold" : ""}">
-          <td class="py-1.5 pr-2 font-mono text-[11px] text-slate-800 dark:text-slate-200 whitespace-nowrap">
+          <td class="py-2 pr-2 font-mono text-[13px] text-slate-800 dark:text-slate-200 whitespace-nowrap">
             #${idx + 1} · ${escapeHtml(t.mmt_time)}
-            ${isLatest ? `<span class="ml-1 text-[9px] font-sans font-bold uppercase text-rose-600 dark:text-rose-400">Latest</span>` : ""}
+            ${isLatest ? `<span class="ml-1 text-[10px] font-sans font-bold uppercase text-rose-600 dark:text-rose-400">Latest</span>` : ""}
           </td>
-          <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap ${hiCol("GOLD_16")}">
+          <td class="py-2 px-2 font-mono text-[13px] whitespace-nowrap ${hiCol("GOLD_16")}">
             <span class="text-amber-800 dark:text-amber-300">${formatNumber(t.gold_16pae_mmk)}</span>
             <span class="ml-1">${formatDeltaBadge(t.gold_16pae_delta, false)}</span>
           </td>
-          <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap ${hiCol("GOLD_15")}">
+          <td class="py-2 px-2 font-mono text-[13px] whitespace-nowrap ${hiCol("GOLD_15")}">
             <span class="text-amber-700 dark:text-amber-400">${formatNumber(t.gold_15pae_mmk)}</span>
             <span class="ml-1">${formatDeltaBadge(t.gold_15pae_delta, false)}</span>
           </td>
-          <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap ${hiCol("USD")}">
+          <td class="py-2 px-2 font-mono text-[13px] whitespace-nowrap ${hiCol("USD")}">
             <span class="text-slate-900 dark:text-slate-100">${formatNumber(t.usd_mmk)}</span>
             <span class="ml-1">${formatDeltaBadge(t.usd_delta, false)}</span>
           </td>
-          <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap ${hiCol("SGD")}">
+          <td class="py-2 px-2 font-mono text-[13px] whitespace-nowrap ${hiCol("SGD")}">
             <span class="text-slate-900 dark:text-slate-100">${formatNumber(t.sgd_mmk)}</span>
             <span class="ml-1">${formatDeltaBadge(t.sgd_delta, false)}</span>
           </td>
-          <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap ${hiCol("THB")}">
+          <td class="py-2 px-2 font-mono text-[13px] whitespace-nowrap ${hiCol("THB")}">
             <span class="text-slate-900 dark:text-slate-100">${Number(t.thb_mmk).toFixed(1)}</span>
             <span class="ml-1">${formatDeltaBadge(t.thb_delta, true)}</span>
           </td>
-          <td class="py-1.5 px-2 font-mono text-[11px] whitespace-nowrap ${hiCol("EUR")}">
+          <td class="py-2 px-2 font-mono text-[13px] whitespace-nowrap ${hiCol("EUR")}">
             <span class="text-slate-900 dark:text-slate-100">${formatNumber(t.eur_mmk)}</span>
             <span class="ml-1">${formatDeltaBadge(t.eur_delta, false)}</span>
           </td>
-          <td class="py-1.5 pl-2 text-right whitespace-nowrap">${badgeLabel}</td>
+          <td class="py-2 pl-2 text-right whitespace-nowrap">${badgeLabel}</td>
         </tr>
       `;
     })
     .join("");
 
   intradayEl.innerHTML = `
-    <div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-      <div class="font-sans text-xs font-bold text-slate-900 dark:text-white">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+      <div class="font-sans text-sm font-bold text-slate-900 dark:text-white">
         Intraday Changes — ${escapeHtml(selectedDay.label)}
-        <span class="ml-1 font-mono text-[11px] font-normal text-slate-500">(${ticks.length} update${ticks.length === 1 ? "" : "s"} recorded)</span>
+        <span class="ml-1 font-mono text-xs font-normal text-slate-500">(${ticks.length} update${ticks.length === 1 ? "" : "s"} recorded)</span>
       </div>
-      <div class="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+      <div class="font-mono text-xs text-slate-500 dark:text-slate-400">
         Day Open → Close: 16P Gold ${formatNumber(selectedDay.gold_16pae_open)} → ${formatNumber(selectedDay.gold_16pae_close)} Ks · USD ${formatNumber(selectedDay.usd_open)} → ${formatNumber(selectedDay.usd_close)} Ks
       </div>
     </div>
     <div class="overflow-x-auto">
       <table class="w-full text-left border-collapse">
         <thead>
-          <tr class="font-sans text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          <tr class="font-sans text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             <th class="pb-1 pr-2">Time (MMT)</th>
             <th class="pb-1 px-2 ${hiCol("GOLD_16")}">16 Pae Gold</th>
             <th class="pb-1 px-2 ${hiCol("GOLD_15")}">15 Pae Gold</th>
@@ -511,20 +511,17 @@ function renderMarketData(data) {
         <div
           data-open-asset="${escapeHtml(c.code)}"
           title="Click to inspect 7-day & intraday ${escapeHtml(c.code)}/MMK changes"
-          class="cursor-pointer rounded bg-white dark:bg-[#20242d] px-2.5 py-1.5 border border-slate-200 dark:border-[#2e3442] hover:border-emerald-400 dark:hover:border-emerald-500/70 shadow-sm transition"
+          class="cursor-pointer rounded bg-white dark:bg-[#20242d] px-2.5 py-2 border border-slate-200 dark:border-[#2e3442] hover:border-emerald-400 dark:hover:border-emerald-500/70 shadow-sm transition"
         >
-          <div class="flex items-center justify-between font-mono text-[10px] text-slate-500 dark:text-slate-400">
-            <span class="font-bold text-slate-900 dark:text-slate-200">${escapeHtml(c.code)}/MMK</span>
-            <span class="text-slate-400 dark:text-slate-500" title="Buy / Sell Street Range">${formatNumber(c.buy_mmk || c.market_est_mmk)}–${formatNumber(c.sell_mmk || c.market_est_mmk)}</span>
+          <div class="flex items-center justify-between gap-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+            <span class="font-bold text-slate-900 dark:text-slate-200">${escapeHtml(c.code)}</span>
+            <span class="text-slate-400 dark:text-slate-500 truncate" title="Buy / Sell Street Range">${formatNumber(c.buy_mmk || c.market_est_mmk)}–${formatNumber(c.sell_mmk || c.market_est_mmk)}</span>
           </div>
-          <div class="flex items-baseline justify-between gap-1 mt-0.5">
-            <div class="font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">
-              ${isDec ? Number(c.market_est_mmk).toFixed(1) : formatNumber(c.market_est_mmk)} <span class="text-[9px] font-normal text-slate-400">Ks</span>
-            </div>
+          <div class="font-mono text-sm font-bold text-emerald-700 dark:text-emerald-400 mt-1 whitespace-nowrap">
+            ${isDec ? Number(c.market_est_mmk).toFixed(1) : formatNumber(c.market_est_mmk)} <span class="text-[11px] font-normal text-slate-400">Ks</span>
+          </div>
+          <div class="flex items-center justify-between gap-1 mt-1">
             ${formatDeltaBadge(c.day_change_mmk || 0, isDec)}
-          </div>
-          <div class="mt-0.5 font-mono text-[9px] text-slate-400 dark:text-slate-500">
-            7d: ${formatSigned(c.week_change_mmk || 0, isDec)} Ks
           </div>
         </div>
       `;
@@ -544,36 +541,31 @@ function renderMarketData(data) {
       <div
         data-open-asset="GOLD_16"
         title="Click to inspect 7-day & intraday 16 Pae Gold changes"
-        class="cursor-pointer rounded bg-white dark:bg-[#20242d] px-2.5 py-1.5 border border-slate-200 dark:border-[#2e3442] hover:border-amber-400 dark:hover:border-amber-500/70 shadow-sm transition"
+        class="cursor-pointer rounded bg-white dark:bg-[#20242d] px-3 py-2 border border-slate-200 dark:border-[#2e3442] hover:border-amber-400 dark:hover:border-amber-500/70 shadow-sm transition"
       >
-        <div class="font-sans text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">16 Pae (Pure Gold)</div>
-        <div class="flex items-baseline justify-between gap-1 mt-0.5">
-          <div class="font-mono text-xs font-bold text-amber-700 dark:text-amber-400">
-            ${formatNumber(data.gold.market_16pae_mmk_tical)} <span class="text-[9px] font-normal text-slate-400">Ks</span>
-          </div>
-          ${formatDeltaBadge(data.gold.day_change_16pae_mmk || 0, false)}
+        <div class="font-sans text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">16 Pae (Pure)</div>
+        <div class="font-mono text-sm font-bold text-amber-700 dark:text-amber-400 mt-1 whitespace-nowrap">
+          ${formatNumber(data.gold.market_16pae_mmk_tical)} <span class="text-[11px] font-normal text-slate-400">Ks</span>
         </div>
-        <div class="mt-0.5 font-mono text-[9px] text-slate-400 dark:text-slate-500">
-          7d: ${formatSigned(data.gold.week_change_16pae_mmk || 0, false)} Ks
+        <div class="mt-1 flex items-center justify-between gap-1">
+          ${formatDeltaBadge(data.gold.day_change_16pae_mmk || 0, false)}
+          <span class="font-mono text-[11px] text-slate-400">${todayUpdates}x today</span>
         </div>
       </div>
       <div
         data-open-asset="GOLD_15"
         title="Click to inspect 7-day & intraday 15 Pae Gold changes"
-        class="cursor-pointer rounded bg-white dark:bg-[#20242d] px-2.5 py-1.5 border border-slate-200 dark:border-[#2e3442] hover:border-amber-400 dark:hover:border-amber-500/70 shadow-sm transition"
+        class="cursor-pointer rounded bg-white dark:bg-[#20242d] px-3 py-2 border border-slate-200 dark:border-[#2e3442] hover:border-amber-400 dark:hover:border-amber-500/70 shadow-sm transition"
       >
-        <div class="flex items-center justify-between font-sans text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+        <div class="flex items-center justify-between gap-1 font-sans text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
           <span>15 Pae</span>
-          <span class="text-slate-400 font-normal" title="YGEA Official Reference">YGEA ${formatNumber(Math.round(data.gold.ygea_ref_mmk_tical / 100000) / 10)}M</span>
+          <span class="text-slate-400 font-normal text-[10px]" title="YGEA Official Reference">YGEA ${formatNumber(Math.round(data.gold.ygea_ref_mmk_tical / 100000) / 10)}M</span>
         </div>
-        <div class="flex items-baseline justify-between gap-1 mt-0.5">
-          <div class="font-mono text-xs font-bold text-amber-700 dark:text-amber-400">
-            ${formatNumber(data.gold.market_15pae_mmk_tical)} <span class="text-[9px] font-normal text-slate-400">Ks</span>
-          </div>
+        <div class="font-mono text-sm font-bold text-amber-700 dark:text-amber-400 mt-1 whitespace-nowrap">
+          ${formatNumber(data.gold.market_15pae_mmk_tical)} <span class="text-[11px] font-normal text-slate-400">Ks</span>
+        </div>
+        <div class="mt-1">
           ${formatDeltaBadge(data.gold.day_change_15pae_mmk || 0, false)}
-        </div>
-        <div class="mt-0.5 font-mono text-[9px] text-slate-400 dark:text-slate-500">
-          ${todayUpdates} update${todayUpdates === 1 ? "" : "s"} today
         </div>
       </div>
     `;
