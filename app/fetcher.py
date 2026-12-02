@@ -1144,7 +1144,7 @@ async def _record_and_attach_history(
     live_fx_rates: dict[str, Any],
     *,
     force_snapshot: bool = False,
-    enable_backfill: bool = True,
+    enable_backfill: bool = False,
     db_path: Path | None = None,
 ) -> MarketResponse:
     """Persist intraday snapshot, ensure 7-day coverage, and attach daily/7d deltas + history."""
@@ -1221,7 +1221,7 @@ async def _record_and_attach_history(
 async def fetch_market_rates(
     *,
     force_snapshot: bool = False,
-    enable_backfill: bool = True,
+    enable_backfill: bool = False,
     db_path: Path | None = None,
 ) -> MarketResponse:
     """Fetch live Yangon street market forex & gold rates with 7-day & intraday change tracking."""
