@@ -6,19 +6,26 @@ import html
 import json
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 
 import feedparser  # type: ignore[import-untyped]
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.database import (
+    MMT_TZ,
     ArticleCreate,
     MarketCalibration,
+    MarketDaySummary,
+    bulk_insert_market_snapshots,
     compute_article_id,
+    count_distinct_market_days,
     get_market_calibration,
+    get_market_history,
+    record_market_snapshot,
 )
 from app.feeds_config import FEEDS_CONFIG, FeedSource
 
@@ -42,8 +49,10 @@ OPEN_METEO_YANGON_URL = (
 )
 
 FOREX_API_URL = "https://open.er-api.com/v6/latest/USD"
+FRANKFURTER_HIST_URL = "https://api.frankfurter.dev/v1"
 GOLD_API_URL = "https://api.gold-api.com/price/XAU"
 GOLD_PAXG_API_URL = "https://api.coinbase.com/v2/prices/PAXG-USD/spot"
+GOLD_PAXG_CANDLES_URL = "https://api.exchange.coinbase.com/products/PAXG-USD/candles?granularity=21600"
 MYANMAR_STREET_FX_URL = "https://egcurrency.com/en/currency/mmk"
 GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 MYMEMORY_TRANSLATE_URL = "https://api.mymemory.translated.net/get"
@@ -187,7 +196,7 @@ class WeatherResponse(BaseModel):
 
 
 class CurrencyRate(BaseModel):
-    """Single currency pair rate against MMK (Street Buy/Sell + CBM Reference)."""
+    """Single currency pair rate against MMK (Street Buy/Sell + CBM Reference + Daily/7d Deltas)."""
 
     code: str
     name: str
@@ -195,26 +204,33 @@ class CurrencyRate(BaseModel):
     market_est_mmk: float
     buy_mmk: float = 0.0
     sell_mmk: float = 0.0
+    day_change_mmk: float = 0.0
+    week_change_mmk: float = 0.0
 
 
 class GoldRate(BaseModel):
-    """Myanmar Gold price reference per tical (Kyattha)."""
+    """Myanmar Gold price reference per tical (Kyattha) with Daily & 7-Day Deltas."""
 
     world_spot_usd_oz: float
     world_equiv_mmk_tical: int
     ygea_ref_mmk_tical: int
     market_16pae_mmk_tical: int
     market_15pae_mmk_tical: int
+    day_change_16pae_mmk: int = 0
+    week_change_16pae_mmk: int = 0
+    day_change_15pae_mmk: int = 0
 
 
 class MarketResponse(BaseModel):
-    """Validated market & gold exchange response for the top-bar widget."""
+    """Validated market & gold exchange response with 7-day daily and intraday history."""
 
     currencies: list[CurrencyRate]
     gold: GoldRate
     updated_at: str
     is_fallback: bool = False
     is_calibrated: bool = False
+    today_update_count: int = 1
+    history: list[MarketDaySummary] = Field(default_factory=list)
 
 
 WMO_WEATHER_LABELS: dict[int, str] = {
@@ -985,10 +1001,232 @@ def _build_market_response(
     )
 
 
-async def fetch_market_rates() -> MarketResponse:
-    """Fetch live Yangon street market forex & gold rates with user calibration support."""
+async def _seed_7day_history_if_needed(
+    current: MarketResponse,
+    live_fx_rates: dict[str, Any],
+    db_path: Path | None = None,
+) -> None:
+    """Backfill missing days in the 7-day window (4 MMT sessions/day) from PAXG 6h candles + ECB FX."""
+    days_present = await asyncio.to_thread(count_distinct_market_days, db_path)
+    if days_present >= 7:
+        return
+
+    now_utc = datetime.now(timezone.utc)
+    now_mmt = now_utc.astimezone(MMT_TZ)
+    today_date = now_mmt.date()
+    start_date = today_date - timedelta(days=6)
+
+    paxg_by_date: dict[str, list[tuple[float, float, float, float]]] = {}
+    fx_by_date: dict[str, dict[str, float]] = {}
+
+    try:
+        async with httpx.AsyncClient(
+            headers={"User-Agent": BROWSER_USER_AGENT},
+            timeout=httpx.Timeout(5.0),
+            follow_redirects=True,
+        ) as client:
+            candles_req = client.get(GOLD_PAXG_CANDLES_URL)
+            fx_req = client.get(
+                f"{FRANKFURTER_HIST_URL}/{(start_date - timedelta(days=4)).isoformat()}..?"
+                "base=USD&symbols=EUR,SGD,THB"
+            )
+            candles_resp, fx_resp = await asyncio.gather(
+                candles_req, fx_req, return_exceptions=True
+            )
+
+        if not isinstance(candles_resp, BaseException) and candles_resp.status_code == 200:
+            raw_candles = candles_resp.json()
+            if isinstance(raw_candles, list):
+                for c in sorted(raw_candles, key=lambda item: int(item[0])):
+                    if isinstance(c, list) and len(c) >= 5:
+                        c_dt = datetime.fromtimestamp(int(c[0]), tz=MMT_TZ)
+                        d_key = c_dt.strftime("%Y-%m-%d")
+                        # (low, high, open, close)
+                        paxg_by_date.setdefault(d_key, []).append(
+                            (float(c[1]), float(c[2]), float(c[3]), float(c[4]))
+                        )
+
+        if not isinstance(fx_resp, BaseException) and fx_resp.status_code == 200:
+            rates_map = fx_resp.json().get("rates", {})
+            if isinstance(rates_map, dict):
+                for d_key, vals in rates_map.items():
+                    if isinstance(vals, dict):
+                        fx_by_date[str(d_key)] = {
+                            "EUR": float(vals.get("EUR", 0) or 0),
+                            "SGD": float(vals.get("SGD", 0) or 0),
+                            "THB": float(vals.get("THB", 0) or 0),
+                        }
+    except Exception:
+        pass
+
+    by_code = {c.code: c.market_est_mmk for c in current.currencies}
+    base_usd = by_code.get("USD", 4835.0)
+    base_eur = by_code.get("EUR", 5250.0)
+    base_sgd = by_code.get("SGD", 3600.0)
+    base_thb = by_code.get("THB", 143.0)
+    base_spot = max(1000.0, current.gold.world_spot_usd_oz)
+    base_g16 = current.gold.market_16pae_mmk_tical
+
+    cur_eur_fx = float(live_fx_rates.get("EUR", 0.92) or 0.92)
+    cur_sgd_fx = float(live_fx_rates.get("SGD", 1.34) or 1.34)
+    cur_thb_fx = float(live_fx_rates.get("THB", 33.8) or 33.8)
+
+    last_known_fx = {"EUR": cur_eur_fx, "SGD": cur_sgd_fx, "THB": cur_thb_fx}
+    for d_key in sorted(fx_by_date.keys()):
+        if d_key <= start_date.isoformat():
+            for k in ("EUR", "SGD", "THB"):
+                if fx_by_date[d_key].get(k, 0) > 0:
+                    last_known_fx[k] = fx_by_date[d_key][k]
+
+    session_slots = ((9, 30), (12, 30), (15, 30), (18, 30))
+    rows_to_seed: list[tuple[int, str, str, float, float, float, float, int, int, float, str]] = []
+
+    # Honest backfill: PAST days only, and only when real PAXG gold candles exist.
+    # No historical Yangon street USD/MMK source exists, so USD is held at today's street rate
+    # (no invented swings); EUR/SGD/THB move only by real ECB cross-rates; gold moves by real spot.
+    for day_offset in range(6, 0, -1):
+        d_obj = today_date - timedelta(days=day_offset)
+        d_str = d_obj.isoformat()
+
+        if d_str in fx_by_date:
+            for k in ("EUR", "SGD", "THB"):
+                if fx_by_date[d_str].get(k, 0) > 0:
+                    last_known_fx[k] = fx_by_date[d_str][k]
+
+        day_candles = paxg_by_date.get(d_str, [])
+        if not day_candles:
+            continue  # no real data for this day -> leave it empty rather than invent values
+        # One estimate per real 6-hour candle close (up to 4 per day)
+        slot_spots = [c[3] for c in day_candles[:4]]
+
+        for idx, spot_raw in enumerate(slot_spots):
+            hh, mm = session_slots[idx]
+            slot_dt = datetime(d_obj.year, d_obj.month, d_obj.day, hh, mm, tzinfo=MMT_TZ)
+            slot_ts = int(slot_dt.timestamp())
+
+            spot_val = max(1000.0, round(spot_raw, 2))
+            spot_ratio = spot_val / base_spot
+            usd_val = base_usd
+
+            eur_fx_ratio = cur_eur_fx / max(0.01, last_known_fx["EUR"])
+            sgd_fx_ratio = cur_sgd_fx / max(0.01, last_known_fx["SGD"])
+            thb_fx_ratio = cur_thb_fx / max(0.01, last_known_fx["THB"])
+
+            eur_val = round(base_eur * (usd_val / base_usd) * eur_fx_ratio, 0)
+            sgd_val = round(base_sgd * (usd_val / base_usd) * sgd_fx_ratio, 0)
+            thb_val = round(base_thb * (usd_val / base_usd) * thb_fx_ratio, 1)
+
+            g16_val = int(round((base_g16 * spot_ratio * (usd_val / base_usd)) / 5000.0) * 5000)
+            g15_val = int(round((g16_val * 15.0 / 16.0) / 5000.0) * 5000)
+
+            rows_to_seed.append(
+                (
+                    slot_ts,
+                    d_str,
+                    f"{hh:02d}:{mm:02d}",
+                    usd_val,
+                    eur_val,
+                    sgd_val,
+                    thb_val,
+                    g16_val,
+                    g15_val,
+                    spot_val,
+                    "historical_est",
+                )
+            )
+
+    if rows_to_seed:
+        await asyncio.to_thread(bulk_insert_market_snapshots, rows_to_seed, db_path)
+
+
+async def _record_and_attach_history(
+    resp: MarketResponse,
+    live_fx_rates: dict[str, Any],
+    *,
+    force_snapshot: bool = False,
+    enable_backfill: bool = True,
+    db_path: Path | None = None,
+) -> MarketResponse:
+    """Persist intraday snapshot, ensure 7-day coverage, and attach daily/7d deltas + history."""
+    if enable_backfill:
+        await _seed_7day_history_if_needed(resp, live_fx_rates, db_path)
+
+    by_code = {c.code: c.market_est_mmk for c in resp.currencies}
+    tag = "calibrated" if resp.is_calibrated else "live"
+    await asyncio.to_thread(
+        lambda: record_market_snapshot(
+            usd_mmk=by_code.get("USD", 4835.0),
+            eur_mmk=by_code.get("EUR", 5250.0),
+            sgd_mmk=by_code.get("SGD", 3600.0),
+            thb_mmk=by_code.get("THB", 143.0),
+            gold_16pae_mmk=resp.gold.market_16pae_mmk_tical,
+            gold_15pae_mmk=resp.gold.market_15pae_mmk_tical,
+            gold_spot_usd=resp.gold.world_spot_usd_oz,
+            source_tag=tag,
+            force=force_snapshot,
+            db_path=db_path,
+        )
+    )
+
+    hist = await asyncio.to_thread(get_market_history, 7, db_path)
+    if not hist.days:
+        return resp
+
+    today_day = hist.days[0]
+    oldest_day = hist.days[-1]
+    day_changes = {
+        "USD": today_day.usd_day_change,
+        "EUR": today_day.eur_day_change,
+        "SGD": today_day.sgd_day_change,
+        "THB": today_day.thb_day_change,
+    }
+    oldest_opens = {
+        "USD": oldest_day.usd_open,
+        "EUR": oldest_day.ticks[0].eur_mmk if oldest_day.ticks else oldest_day.eur_close,
+        "SGD": oldest_day.ticks[0].sgd_mmk if oldest_day.ticks else oldest_day.sgd_close,
+        "THB": oldest_day.ticks[0].thb_mmk if oldest_day.ticks else oldest_day.thb_close,
+    }
+
+    updated_currencies = [
+        c.model_copy(
+            update={
+                "day_change_mmk": day_changes.get(c.code, 0.0),
+                "week_change_mmk": round(
+                    c.market_est_mmk - oldest_opens.get(c.code, c.market_est_mmk),
+                    2 if c.code == "THB" else 1,
+                ),
+            }
+        )
+        for c in resp.currencies
+    ]
+    oldest_g16 = oldest_day.gold_16pae_open
+    updated_gold = resp.gold.model_copy(
+        update={
+            "day_change_16pae_mmk": today_day.gold_16pae_day_change,
+            "day_change_15pae_mmk": today_day.gold_15pae_day_change,
+            "week_change_16pae_mmk": resp.gold.market_16pae_mmk_tical - oldest_g16,
+        }
+    )
+
+    return resp.model_copy(
+        update={
+            "currencies": updated_currencies,
+            "gold": updated_gold,
+            "today_update_count": today_day.update_count,
+            "history": hist.days,
+        }
+    )
+
+
+async def fetch_market_rates(
+    *,
+    force_snapshot: bool = False,
+    enable_backfill: bool = True,
+    db_path: Path | None = None,
+) -> MarketResponse:
+    """Fetch live Yangon street market forex & gold rates with 7-day & intraday change tracking."""
     default_gold_usd = 3909.0
-    calibration = await asyncio.to_thread(get_market_calibration)
+    calibration = await asyncio.to_thread(get_market_calibration, db_path)
     try:
         async with httpx.AsyncClient(
             headers={"User-Agent": BROWSER_USER_AGENT},
@@ -1033,12 +1271,19 @@ async def fetch_market_rates() -> MarketResponse:
         if not isinstance(street_resp, BaseException) and street_resp.status_code == 200:
             street_rates = _parse_street_mmk_html(street_resp.text)
 
-        return _build_market_response(
+        base_resp = _build_market_response(
             rates=rates,
             gold_spot_usd=gold_spot_usd,
             is_fallback=False,
             street_rates=street_rates,
             calibration=calibration,
+        )
+        return await _record_and_attach_history(
+            base_resp,
+            rates,
+            force_snapshot=force_snapshot,
+            enable_backfill=enable_backfill,
+            db_path=db_path,
         )
     except Exception:
         fallback_rates: dict[str, float] = {
@@ -1047,10 +1292,20 @@ async def fetch_market_rates() -> MarketResponse:
             "SGD": 1.342,
             "THB": 33.75,
         }
-        return _build_market_response(
+        base_resp = _build_market_response(
             rates=fallback_rates,
             gold_spot_usd=default_gold_usd,
             is_fallback=True,
             street_rates=None,
             calibration=calibration,
         )
+        try:
+            return await _record_and_attach_history(
+                base_resp,
+                fallback_rates,
+                force_snapshot=force_snapshot,
+                enable_backfill=False,
+                db_path=db_path,
+            )
+        except Exception:
+            return base_resp

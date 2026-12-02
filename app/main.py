@@ -19,14 +19,17 @@ from app.database import (
     ArticlesResponse,
     DismissCategoryRequest,
     MarketCalibration,
+    MarketHistoryResponse,
     clear_market_calibration,
     dismiss_article,
     dismiss_category_articles,
     get_active_articles,
+    get_market_history,
     get_unread_counts,
     init_db,
     merge_existing_duplicates,
     purge_old_articles,
+    purge_old_market_snapshots,
     save_market_calibration,
     search_articles,
     toggle_save_article,
@@ -69,26 +72,35 @@ class DismissCategoryResponse(BaseModel):
     dismissed_count: int
 
 
-AUTO_REFRESH_INTERVAL_SECONDS = 1800  # 30 minutes
+MARKET_POLL_INTERVAL_SECONDS = 900  # 15 minutes (captures 3-6+ daily FX/Gold shifts)
 
 
 async def _background_auto_refresh_loop() -> None:
-    """Periodically fetch all 90 feeds every 30 minutes so news stays fresh every day."""
+    """Poll Yangon FX/Gold rates every 15 minutes and refresh RSS feeds every 30 minutes."""
+    tick = 0
     while True:
-        await asyncio.sleep(AUTO_REFRESH_INTERVAL_SECONDS)
+        await asyncio.sleep(MARKET_POLL_INTERVAL_SECONDS)
+        tick += 1
         try:
-            articles, _ = await fetch_all_feeds()
-            await asyncio.to_thread(upsert_articles, articles)
-            await asyncio.to_thread(purge_old_articles, 7)
+            await fetch_market_rates()
+            await asyncio.to_thread(purge_old_market_snapshots, 7)
         except Exception:
-            continue
+            pass
+        if tick % 2 == 0:
+            try:
+                articles, _ = await fetch_all_feeds()
+                await asyncio.to_thread(upsert_articles, articles)
+                await asyncio.to_thread(purge_old_articles, 7)
+            except Exception:
+                continue
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Initialize SQLite schema, purge expired articles (>7d), and start background auto-refresh task."""
+    """Initialize SQLite schema, purge expired (>7d) articles & market logs, and start background loop."""
     init_db()
     await asyncio.to_thread(purge_old_articles, 7)
+    await asyncio.to_thread(purge_old_market_snapshots, 7)
     await asyncio.to_thread(merge_existing_duplicates)
     refresh_task = asyncio.create_task(_background_auto_refresh_loop())
     try:
@@ -210,18 +222,30 @@ async def get_weather() -> WeatherResponse:
 
 @app.get("/api/market", response_model=MarketResponse)
 async def get_market() -> MarketResponse:
-    """Return live Myanmar currency exchange rates (USD, EUR, SGD, THB) and Myanmar Gold reference."""
+    """Return live Myanmar currency exchange rates, Gold reference, and 7-day intraday history."""
     return await fetch_market_rates()
+
+
+@app.get("/api/market/history", response_model=MarketHistoryResponse)
+async def market_history(
+    days: int = Query(default=7, ge=1, le=7, description="Number of days (up to 7) in MMT"),
+) -> MarketHistoryResponse:
+    """Return up to 7 days of daily summaries and intraday (3-6x/day) FX & Gold changes."""
+    hist = await asyncio.to_thread(get_market_history, days)
+    if not hist.days:
+        await fetch_market_rates()
+        hist = await asyncio.to_thread(get_market_history, days)
+    return hist
 
 
 @app.post("/api/market/calibrate", response_model=MarketResponse)
 async def calibrate_market(payload: MarketCalibration) -> MarketResponse:
-    """Save custom Yangon street market rates (protected by ADMIN_PIN)."""
+    """Save custom Yangon street market rates and log an intraday change (protected by ADMIN_PIN)."""
     expected_pin = os.getenv("ADMIN_PIN", "$Billionaire3")
     if payload.pin != expected_pin:
         raise HTTPException(status_code=403, detail="Invalid Admin PIN")
     await asyncio.to_thread(save_market_calibration, payload)
-    return await fetch_market_rates()
+    return await fetch_market_rates(force_snapshot=True)
 
 
 @app.delete("/api/market/calibrate", response_model=MarketResponse)
@@ -233,7 +257,7 @@ async def reset_market_calibration(
     if pin != expected_pin:
         raise HTTPException(status_code=403, detail="Invalid Admin PIN")
     await asyncio.to_thread(clear_market_calibration)
-    return await fetch_market_rates()
+    return await fetch_market_rates(force_snapshot=True)
 
 
 @app.get("/api/health/feeds", response_model=FeedHealthSnapshot)

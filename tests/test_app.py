@@ -577,3 +577,93 @@ def test_near_duplicate_stories_are_merged_across_sources(tmp_path: Path) -> Non
         title_signature("Victoria election 2026 live results: votes tracker and state seat count"),
         title_signature("2026 House Election Results by the Numbers"),
     )
+
+
+def test_market_7day_and_intraday_changes(tmp_path: Path) -> None:
+    """Verify multiple intraday FX/Gold updates per day, delta computation, and 7-day pruning."""
+    from datetime import timedelta
+    from app.database import MMT_TZ, get_market_history, record_market_snapshot
+
+    db_file = tmp_path / "test_market_hist.db"
+    init_db(db_file)
+
+    now_mmt = datetime.now(MMT_TZ)
+    today_date = now_mmt.date()
+
+    # 1. Insert an expired 9-day-old snapshot (should be pruned automatically)
+    old_dt = datetime(
+        (today_date - timedelta(days=9)).year,
+        (today_date - timedelta(days=9)).month,
+        (today_date - timedelta(days=9)).day,
+        10,
+        0,
+        tzinfo=MMT_TZ,
+    )
+    record_market_snapshot(
+        usd_mmk=4750,
+        eur_mmk=5150,
+        sgd_mmk=3550,
+        thb_mmk=140.0,
+        gold_16pae_mmk=9800000,
+        gold_15pae_mmk=9185000,
+        gold_spot_usd=3850.0,
+        recorded_ts=int(old_dt.timestamp()),
+        db_path=db_file,
+    )
+
+    # 2. Yesterday close
+    y_date = today_date - timedelta(days=1)
+    y_dt = datetime(y_date.year, y_date.month, y_date.day, 18, 0, tzinfo=MMT_TZ)
+    record_market_snapshot(
+        usd_mmk=4800,
+        eur_mmk=5200,
+        sgd_mmk=3600,
+        thb_mmk=142.0,
+        gold_16pae_mmk=10000000,
+        gold_15pae_mmk=9375000,
+        gold_spot_usd=3900.0,
+        recorded_ts=int(y_dt.timestamp()),
+        db_path=db_file,
+    )
+
+    # 3. Today: 4 distinct intraday updates (09:00, 12:00, 15:00, 18:00 MMT) + 1 unchanged poll
+    intraday_points = [
+        ((9, 0), 4810, 10025000),
+        ((12, 0), 4825, 10050000),
+        ((12, 20), 4825, 10050000),  # identical rate -> should NOT duplicate
+        ((15, 0), 4815, 10035000),
+        ((18, 0), 4840, 10080000),
+    ]
+    inserted_flags = []
+    for (hh, mm), usd, g16 in intraday_points:
+        t_dt = datetime(today_date.year, today_date.month, today_date.day, hh, mm, tzinfo=MMT_TZ)
+        ok = record_market_snapshot(
+            usd_mmk=usd,
+            eur_mmk=5220,
+            sgd_mmk=3615,
+            thb_mmk=143.2,
+            gold_16pae_mmk=g16,
+            gold_15pae_mmk=int(round((g16 * 15 / 16) / 5000) * 5000),
+            gold_spot_usd=3920.0,
+            recorded_ts=int(t_dt.timestamp()),
+            db_path=db_file,
+        )
+        inserted_flags.append(ok)
+
+    assert inserted_flags == [True, True, False, True, True]
+
+    hist = get_market_history(7, db_file)
+    # 9-day-old row was purged; only Today and Yesterday remain
+    assert len(hist.days) == 2
+    today_summary = hist.days[0]
+    assert today_summary.update_count == 4
+    assert today_summary.usd_open == 4810
+    assert today_summary.usd_close == 4840
+    assert today_summary.usd_high == 4840
+    assert today_summary.usd_low == 4810
+    # Today close (4840) vs Yesterday close (4800) = +40
+    assert today_summary.usd_day_change == 40.0
+    assert today_summary.gold_16pae_day_change == 80000
+    # Step-by-step intraday deltas on Today: +10 (vs 4800), +15, -10, +25
+    assert [t.usd_delta for t in today_summary.ticks] == [10.0, 15.0, -10.0, 25.0]
+

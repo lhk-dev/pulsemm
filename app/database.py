@@ -5,7 +5,7 @@ import os
 import re
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from pydantic import BaseModel, ConfigDict, Field
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "news_aggregator.db"
+MMT_TZ = timezone(timedelta(hours=6, minutes=30))
 
 TRACKING_PARAMS = frozenset(
     {
@@ -169,6 +170,68 @@ class MarketCalibration(BaseModel):
     pin: str | None = None
 
 
+class MarketTick(BaseModel):
+    """Single intraday Yangon FX & Gold snapshot with step-by-step price deltas."""
+
+    recorded_ts: int
+    mmt_date: str
+    mmt_time: str
+    usd_mmk: float
+    eur_mmk: float
+    sgd_mmk: float
+    thb_mmk: float
+    gold_16pae_mmk: int
+    gold_15pae_mmk: int
+    gold_spot_usd: float
+    source_tag: str = "live"
+    usd_delta: float = 0.0
+    eur_delta: float = 0.0
+    sgd_delta: float = 0.0
+    thb_delta: float = 0.0
+    gold_16pae_delta: int = 0
+    gold_15pae_delta: int = 0
+
+
+class MarketDaySummary(BaseModel):
+    """Daily aggregated summary (Open, Close, High, Low, Day Change, and all intraday updates)."""
+
+    mmt_date: str
+    label: str
+    update_count: int
+    usd_open: float
+    usd_close: float
+    usd_high: float
+    usd_low: float
+    usd_day_change: float
+    eur_close: float
+    eur_day_change: float
+    sgd_close: float
+    sgd_high: float
+    sgd_low: float
+    sgd_day_change: float
+    thb_close: float
+    thb_high: float
+    thb_low: float
+    thb_day_change: float
+    gold_16pae_open: int
+    gold_16pae_close: int
+    gold_16pae_high: int
+    gold_16pae_low: int
+    gold_16pae_day_change: int
+    gold_15pae_close: int
+    gold_15pae_day_change: int
+    gold_spot_close: float
+    ticks: list[MarketTick]
+
+
+class MarketHistoryResponse(BaseModel):
+    """7-day daily and intraday price change history for Myanmar FX and Gold."""
+
+    days: list[MarketDaySummary]
+    total_snapshots: int
+    window_days: int = 7
+
+
 def canonicalize_url(raw_url: str) -> str:
     """Normalize URL by stripping tracking parameters and fragments before hashing."""
     cleaned = raw_url.strip()
@@ -276,6 +339,30 @@ def init_db(db_path: Path | None = None) -> None:
                 gold_16pae_mmk INTEGER,
                 updated_at TEXT NOT NULL
             );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_ts INTEGER NOT NULL,
+                mmt_date TEXT NOT NULL,
+                mmt_time TEXT NOT NULL,
+                usd_mmk REAL NOT NULL,
+                eur_mmk REAL NOT NULL,
+                sgd_mmk REAL NOT NULL,
+                thb_mmk REAL NOT NULL,
+                gold_16pae_mmk INTEGER NOT NULL,
+                gold_15pae_mmk INTEGER NOT NULL,
+                gold_spot_usd REAL NOT NULL,
+                source_tag TEXT NOT NULL DEFAULT 'live'
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_market_snapshots_date_ts
+            ON market_snapshots (mmt_date DESC, recorded_ts ASC);
             """
         )
         # SQLite FTS5 Full-Text Search virtual table + automatic sync triggers
@@ -783,5 +870,321 @@ def clear_market_calibration(db_path: Path | None = None) -> None:
     """Clear manual calibration and revert to live scraped/calculated street rates."""
     with get_connection(db_path) as conn:
         conn.execute("DELETE FROM market_calibration WHERE id = 1;")
+
+
+def purge_old_market_snapshots(max_days: int = 7, db_path: Path | None = None) -> int:
+    """Keep only the most recent `max_days` (default 7 calendar days in MMT) of market snapshots."""
+    today_mmt = datetime.now(MMT_TZ).date()
+    cutoff_date = (today_mmt - timedelta(days=max(1, max_days) - 1)).isoformat()
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            "DELETE FROM market_snapshots WHERE mmt_date < ?;",
+            (cutoff_date,),
+        )
+        return int(cursor.rowcount)
+
+
+def count_distinct_market_days(db_path: Path | None = None) -> int:
+    """Return how many distinct MMT calendar days currently exist in market_snapshots."""
+    today_mmt = datetime.now(MMT_TZ).date()
+    cutoff_date = (today_mmt - timedelta(days=6)).isoformat()
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT mmt_date) AS cnt FROM market_snapshots WHERE mmt_date >= ?;",
+            (cutoff_date,),
+        ).fetchone()
+    return int(row["cnt"]) if row else 0
+
+
+def record_market_snapshot(
+    *,
+    usd_mmk: float,
+    eur_mmk: float,
+    sgd_mmk: float,
+    thb_mmk: float,
+    gold_16pae_mmk: int,
+    gold_15pae_mmk: int,
+    gold_spot_usd: float,
+    source_tag: str = "live",
+    recorded_ts: int | None = None,
+    force: bool = False,
+    db_path: Path | None = None,
+) -> bool:
+    """Record a new intraday market snapshot when rates change (or on first check of the MMT day)."""
+    ts = recorded_ts if recorded_ts is not None else int(datetime.now(timezone.utc).timestamp())
+    dt_mmt = datetime.fromtimestamp(ts, tz=MMT_TZ)
+    mmt_date = dt_mmt.strftime("%Y-%m-%d")
+    mmt_time = dt_mmt.strftime("%H:%M")
+
+    with get_connection(db_path) as conn:
+        last = conn.execute(
+            """
+            SELECT id, recorded_ts, usd_mmk, eur_mmk, sgd_mmk, thb_mmk, gold_16pae_mmk, source_tag
+            FROM market_snapshots
+            WHERE mmt_date = ?
+            ORDER BY recorded_ts DESC, id DESC
+            LIMIT 1;
+            """,
+            (mmt_date,),
+        ).fetchone()
+
+        if last is not None and not force:
+            changed = (
+                (str(last["source_tag"]) == "historical_est" and source_tag != "historical_est")
+                or abs(usd_mmk - float(last["usd_mmk"])) >= 1.0
+                or abs(eur_mmk - float(last["eur_mmk"])) >= 1.0
+                or abs(sgd_mmk - float(last["sgd_mmk"])) >= 1.0
+                or abs(thb_mmk - float(last["thb_mmk"])) >= 0.1
+                or abs(gold_16pae_mmk - int(last["gold_16pae_mmk"])) >= 5000
+            )
+            if not changed:
+                return False
+            # Coalesce rapid micro-changes within 10 minutes into the latest intraday slot
+            if 0 <= (ts - int(last["recorded_ts"])) < 600:
+                conn.execute(
+                    """
+                    UPDATE market_snapshots
+                    SET recorded_ts = ?, mmt_time = ?, usd_mmk = ?, eur_mmk = ?,
+                        sgd_mmk = ?, thb_mmk = ?, gold_16pae_mmk = ?, gold_15pae_mmk = ?,
+                        gold_spot_usd = ?, source_tag = ?
+                    WHERE id = ?;
+                    """,
+                    (
+                        ts,
+                        mmt_time,
+                        round(usd_mmk, 0),
+                        round(eur_mmk, 0),
+                        round(sgd_mmk, 0),
+                        round(thb_mmk, 1),
+                        int(gold_16pae_mmk),
+                        int(gold_15pae_mmk),
+                        round(gold_spot_usd, 2),
+                        source_tag,
+                        int(last["id"]),
+                    ),
+                )
+                return True
+
+        conn.execute(
+            """
+            INSERT INTO market_snapshots (
+                recorded_ts, mmt_date, mmt_time, usd_mmk, eur_mmk, sgd_mmk, thb_mmk,
+                gold_16pae_mmk, gold_15pae_mmk, gold_spot_usd, source_tag
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                ts,
+                mmt_date,
+                mmt_time,
+                round(usd_mmk, 0),
+                round(eur_mmk, 0),
+                round(sgd_mmk, 0),
+                round(thb_mmk, 1),
+                int(gold_16pae_mmk),
+                int(gold_15pae_mmk),
+                round(gold_spot_usd, 2),
+                source_tag,
+            ),
+        )
+    purge_old_market_snapshots(7, db_path)
+    return True
+
+
+def bulk_insert_market_snapshots(
+    rows: list[tuple[int, str, str, float, float, float, float, int, int, float, str]],
+    db_path: Path | None = None,
+) -> int:
+    """Insert historical backfill snapshots only for MMT dates that do not yet have data."""
+    if not rows:
+        return 0
+    inserted = 0
+    with get_connection(db_path) as conn:
+        existing_dates = {
+            str(r["mmt_date"])
+            for r in conn.execute("SELECT DISTINCT mmt_date FROM market_snapshots;").fetchall()
+        }
+        to_insert = [r for r in rows if r[1] not in existing_dates]
+        if to_insert:
+            conn.executemany(
+                """
+                INSERT INTO market_snapshots (
+                    recorded_ts, mmt_date, mmt_time, usd_mmk, eur_mmk, sgd_mmk, thb_mmk,
+                    gold_16pae_mmk, gold_15pae_mmk, gold_spot_usd, source_tag
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                to_insert,
+            )
+            inserted = len(to_insert)
+    purge_old_market_snapshots(7, db_path)
+    return inserted
+
+
+def _format_mmt_day_label(mmt_date_str: str, today_str: str, yesterday_str: str) -> str:
+    """Format YYYY-MM-DD into a human-friendly Myanmar market day label."""
+    try:
+        d = datetime.strptime(mmt_date_str, "%Y-%m-%d").date()
+        short = d.strftime("%a, %b %-d")
+    except ValueError:
+        short = mmt_date_str
+    if mmt_date_str == today_str:
+        return f"Today · {short}"
+    if mmt_date_str == yesterday_str:
+        return f"Yesterday · {short}"
+    return short
+
+
+def get_market_history(max_days: int = 7, db_path: Path | None = None) -> MarketHistoryResponse:
+    """Return up to `max_days` (default 7) of daily and intraday FX/Gold price changes."""
+    now_mmt = datetime.now(MMT_TZ).date()
+    today_str = now_mmt.isoformat()
+    yesterday_str = (now_mmt - timedelta(days=1)).isoformat()
+    cutoff_date = (now_mmt - timedelta(days=max(1, max_days) - 1)).isoformat()
+    # Also fetch 1 extra prior day's closing snapshot (if present) so the 7th day's daily delta is exact
+    prior_date = (now_mmt - timedelta(days=max(1, max_days))).isoformat()
+
+    with get_connection(db_path) as conn:
+        raw_rows = conn.execute(
+            """
+            SELECT recorded_ts, mmt_date, mmt_time, usd_mmk, eur_mmk, sgd_mmk, thb_mmk,
+                   gold_16pae_mmk, gold_15pae_mmk, gold_spot_usd, source_tag
+            FROM market_snapshots
+            WHERE mmt_date >= ?
+            ORDER BY mmt_date ASC, recorded_ts ASC, id ASC;
+            """,
+            (prior_date,),
+        ).fetchall()
+
+    if not raw_rows:
+        return MarketHistoryResponse(days=[], total_snapshots=0, window_days=max_days)
+
+    ticks_by_date: dict[str, list[MarketTick]] = {}
+    prev_row: sqlite3.Row | None = None
+
+    for row in raw_rows:
+        d_str = str(row["mmt_date"])
+        usd = float(row["usd_mmk"])
+        eur = float(row["eur_mmk"])
+        sgd = float(row["sgd_mmk"])
+        thb = float(row["thb_mmk"])
+        g16 = int(row["gold_16pae_mmk"])
+        g15 = int(row["gold_15pae_mmk"])
+        spot = float(row["gold_spot_usd"])
+
+        if prev_row is not None:
+            usd_delta = round(usd - float(prev_row["usd_mmk"]), 1)
+            eur_delta = round(eur - float(prev_row["eur_mmk"]), 1)
+            sgd_delta = round(sgd - float(prev_row["sgd_mmk"]), 1)
+            thb_delta = round(thb - float(prev_row["thb_mmk"]), 2)
+            g16_delta = g16 - int(prev_row["gold_16pae_mmk"])
+            g15_delta = g15 - int(prev_row["gold_15pae_mmk"])
+        else:
+            usd_delta = eur_delta = sgd_delta = thb_delta = 0.0
+            g16_delta = g15_delta = 0
+
+        prev_row = row
+        if d_str < cutoff_date:
+            continue
+
+        ticks_by_date.setdefault(d_str, []).append(
+            MarketTick(
+                recorded_ts=int(row["recorded_ts"]),
+                mmt_date=d_str,
+                mmt_time=str(row["mmt_time"]),
+                usd_mmk=usd,
+                eur_mmk=eur,
+                sgd_mmk=sgd,
+                thb_mmk=thb,
+                gold_16pae_mmk=g16,
+                gold_15pae_mmk=g15,
+                gold_spot_usd=spot,
+                source_tag=str(row["source_tag"]),
+                usd_delta=usd_delta,
+                eur_delta=eur_delta,
+                sgd_delta=sgd_delta,
+                thb_delta=thb_delta,
+                gold_16pae_delta=g16_delta,
+                gold_15pae_delta=g15_delta,
+            )
+        )
+
+    # Find prior day close if available before cutoff_date
+    prior_closes: tuple[float, float, float, float, int, int] | None = None
+    for row in raw_rows:
+        if str(row["mmt_date"]) < cutoff_date:
+            prior_closes = (
+                float(row["usd_mmk"]),
+                float(row["eur_mmk"]),
+                float(row["sgd_mmk"]),
+                float(row["thb_mmk"]),
+                int(row["gold_16pae_mmk"]),
+                int(row["gold_15pae_mmk"]),
+            )
+
+    day_summaries_asc: list[MarketDaySummary] = []
+    for d_str in sorted(ticks_by_date.keys()):
+        day_ticks = ticks_by_date[d_str]
+        first = day_ticks[0]
+        last = day_ticks[-1]
+
+        if prior_closes is not None:
+            p_usd, p_eur, p_sgd, p_thb, p_g16, p_g15 = prior_closes
+        else:
+            p_usd = first.usd_mmk
+            p_eur = first.eur_mmk
+            p_sgd = first.sgd_mmk
+            p_thb = first.thb_mmk
+            p_g16 = first.gold_16pae_mmk
+            p_g15 = first.gold_15pae_mmk
+
+        day_summaries_asc.append(
+            MarketDaySummary(
+                mmt_date=d_str,
+                label=_format_mmt_day_label(d_str, today_str, yesterday_str),
+                update_count=len(day_ticks),
+                usd_open=first.usd_mmk,
+                usd_close=last.usd_mmk,
+                usd_high=max(t.usd_mmk for t in day_ticks),
+                usd_low=min(t.usd_mmk for t in day_ticks),
+                usd_day_change=round(last.usd_mmk - p_usd, 1),
+                eur_close=last.eur_mmk,
+                eur_day_change=round(last.eur_mmk - p_eur, 1),
+                sgd_close=last.sgd_mmk,
+                sgd_high=max(t.sgd_mmk for t in day_ticks),
+                sgd_low=min(t.sgd_mmk for t in day_ticks),
+                sgd_day_change=round(last.sgd_mmk - p_sgd, 1),
+                thb_close=last.thb_mmk,
+                thb_high=max(t.thb_mmk for t in day_ticks),
+                thb_low=min(t.thb_mmk for t in day_ticks),
+                thb_day_change=round(last.thb_mmk - p_thb, 2),
+                gold_16pae_open=first.gold_16pae_mmk,
+                gold_16pae_close=last.gold_16pae_mmk,
+                gold_16pae_high=max(t.gold_16pae_mmk for t in day_ticks),
+                gold_16pae_low=min(t.gold_16pae_mmk for t in day_ticks),
+                gold_16pae_day_change=last.gold_16pae_mmk - p_g16,
+                gold_15pae_close=last.gold_15pae_mmk,
+                gold_15pae_day_change=last.gold_15pae_mmk - p_g15,
+                gold_spot_close=last.gold_spot_usd,
+                ticks=day_ticks,
+            )
+        )
+        prior_closes = (
+            last.usd_mmk,
+            last.eur_mmk,
+            last.sgd_mmk,
+            last.thb_mmk,
+            last.gold_16pae_mmk,
+            last.gold_15pae_mmk,
+        )
+
+    day_summaries_desc = list(reversed(day_summaries_asc))[:max_days]
+    total_snaps = sum(d.update_count for d in day_summaries_desc)
+    return MarketHistoryResponse(
+        days=day_summaries_desc,
+        total_snapshots=total_snaps,
+        window_days=max_days,
+    )
+
 
 
